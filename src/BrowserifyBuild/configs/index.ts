@@ -23,7 +23,8 @@ interface Props {
 export const esbuildConfig = ({
   vfs, rootDir = ROOT_DIR, esbuildConfig: options = {}, logStream, less, fileList = new Set<string>(),
 }: Props): BuildOptions => {
-  const { alias, external, plugins = [], define, ...rest } = options;
+  // tsconfig 是虚拟文件系统内的路径。tsconfigRaw 还需传给 esbuild 处理 JSX 等设置。
+  const { alias, external, tsconfig, plugins = [], define, ...rest } = options;
   const cwd = path.resolve('/', rootDir, options.absWorkingDir || '.');
   const entryPoints = options.entryPoints ??
     (options.stdin ? undefined : ['src/index.jsx']);
@@ -61,6 +62,10 @@ export const esbuildConfig = ({
         external, alias,
         loader: options.loader,
         resolveExtensions: options.resolveExtensions,
+        platform: options.platform,
+        conditions: options.conditions,
+        tsconfig,
+        tsconfigRaw: options.tsconfigRaw,
       }),
       streamingLogsLoader(fileList, logStream),
     ],

@@ -103,6 +103,53 @@ async function installation(page) {
   assert.equal(await page.evaluate((file) => box.fs.exists(file), file), true);
 }
 
+async function compatibility(page, requests) {
+  const compiled = await page.evaluate(async () => {
+    const file = (content) => ({ fileType: 'document', content });
+    await box.mount({
+      'tsconfig.json': file(`{
+        // 验证 Worker 中的 JSONC 按需加载。
+        "compilerOptions": { "baseUrl": "./src", "paths": { "@/*": ["lib/*"] }, },
+      }`),
+      'src/main.ts': file(`
+        import text from '@/message';
+        import value from 'example/feature';
+        import './style.less';
+        console.log(text, value, require('example/feature'));
+      `),
+      'src/lib/message.ts': file('export default "message-from-paths"'),
+      'node_modules/example/package.json': file(JSON.stringify({
+        name: 'example',
+        exports: { './feature': { browser: { import: './esm.js', require: './cjs.js' } } },
+      })),
+      'node_modules/example/esm.js': file('export default "browser-esm"'),
+      'node_modules/example/cjs.js': file('module.exports = "browser-cjs"'),
+      'src/style.less': file('@import "./parts/theme";'),
+      'src/parts/theme.less': file('@import "../colors.less"; h1 { color: @brand; background: url("./logo.png"); }'),
+      'src/parts/logo.png': file(Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10)),
+      'src/colors.less': file('@brand: red;'),
+    });
+    const compile = async () => {
+      await box.spawn('npm', ['run', 'build'], undefined, {
+        entryPoints: ['src/main.ts'], sourcemap: false,
+      });
+      return box.fs.readFile('/demo/dist/app.css');
+    };
+    const first = await compile();
+    await box.mount({ 'src/colors.less': file('@brand: green;') });
+    const second = await compile();
+    return { first, second, js: await box.fs.readFile('/demo/dist/app.js') };
+  });
+  for (const text of ['message-from-paths', 'browser-esm', 'browser-cjs']) {
+    assert.ok(compiled.js.includes(text), text);
+  }
+  assert.match(compiled.first, /color: red/);
+  assert.match(compiled.second, /color: green/);
+  assert.match(compiled.second, /data:image\/png/);
+  assert.ok(!requests.some((url) => /\.less(?:$|\?)/.test(url)), 'Less 导入不得回退到网络');
+  console.log('包的条件导出、JSONC 路径映射和多级 Less 导入通过');
+}
+
 async function production(browser) {
   const { page, errors, requests, workers } = await open(browser, path.join(root, 'dist'));
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
@@ -146,6 +193,7 @@ async function production(browser) {
   assert.equal(await page.evaluate(() => box.fs.exists('/demo/dist/app.css')), false);
   assert.match(await page.evaluate(() => box.fs.readFile('/demo/dist/app.js')), /console\.log\(2\)/);
   await installation(page);
+  await compatibility(page, requests);
   await page.evaluate(() => box.dispose());
   assert.equal(requests.filter((url) => url === origin + '/local/esbuild.wasm').length, 1);
   assert.deepEqual(errors, []);
