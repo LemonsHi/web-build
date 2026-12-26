@@ -80,6 +80,109 @@ describe('BrowserifyBuild', () => {
     expect(await fs.readFile(css.path)).toBe(css.text);
   });
 
+  test('第二个文件提交失败会恢复旧版本、撤销新建文件，随后可重试', async () => {
+    const builder = createBuilder();
+    const updated = [output(js.path, 'next'), cssMap, output(css.path, 'next style')];
+    mockBuild.mockResolvedValueOnce({ outputFiles: [js, css] })
+      .mockResolvedValue({ outputFiles: updated });
+    await builder.runBuild();
+    const rename = fs.rename.bind(fs);
+    const spy = jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (from.includes('/new/') && to === css.path) throw new Error('commit failed');
+      await rename(from, to);
+    });
+
+    await expect(builder.runBuild()).rejects.toThrow('commit failed');
+    expect(await fs.readFile(js.path)).toBe(js.text);
+    expect(await fs.readFile(css.path)).toBe(css.text);
+    expect(await fs.exists(cssMap.path)).toBe(false);
+    expect(await fs.readdir('/vf-root')).toEqual(['dist']);
+    spy.mockRestore();
+    await builder.runBuild();
+    expect(await fs.readFile(js.path)).toBe('next');
+    expect(await fs.readFile(css.path)).toBe('next style');
+  });
+
+  test('删除过期产物失败也会撤销替换和已经移走的旧文件', async () => {
+    const builder = createBuilder();
+    mockBuild.mockResolvedValueOnce({ outputFiles: [js, css, cssMap] })
+      .mockResolvedValue({ outputFiles: [output(js.path, 'updated')] });
+    await builder.runBuild();
+    const rename = fs.rename.bind(fs);
+    jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (from === cssMap.path) throw new Error('cleanup failed');
+      await rename(from, to);
+    });
+    await expect(builder.runBuild()).rejects.toThrow('cleanup failed');
+    for (const file of [js, css, cssMap]) {
+      expect(await fs.readFile(file.path)).toBe(file.text);
+    }
+  });
+
+  test('暂存文件校验失败时不发布任何文件', async () => {
+    const builder = createBuilder();
+    await builder.runBuild();
+    mockBuild.mockResolvedValue({ outputFiles: [output(js.path, 'changed'), css] });
+    const write = fs.writeFile.bind(fs);
+    jest.spyOn(fs, 'writeFile').mockImplementation((name, data, ...args) =>
+      write(name, name.endsWith('app.css') ? 'truncated' : data, ...args)
+    );
+    await expect(builder.runBuild()).rejects.toThrow('暂存产物校验失败');
+    expect(await fs.readFile(js.path)).toBe(js.text);
+    expect(await fs.exists(css.path)).toBe(false);
+    expect(await fs.readdir('/vf-root')).toEqual(['dist']);
+  });
+
+  test('回滚失败时报告备份位置，并保留原文件以便恢复', async () => {
+    const builder = createBuilder();
+    await builder.runBuild();
+    mockBuild.mockResolvedValue({ outputFiles: [output(js.path, 'changed')] });
+    const rename = fs.rename.bind(fs);
+    jest.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (to === js.path) throw new Error('rename failed');
+      await rename(from, to);
+    });
+    await expect(builder.runBuild()).rejects.toThrow(/回滚失败.*\.web-build-/);
+    const backup = (await fs.readdir('/vf-root')).find((name) => name.startsWith('.web-build-'));
+    expect(await fs.readFile(`/vf-root/${backup}/old${js.path}`)).toBe(js.text);
+  });
+
+  test('保留暂存过程中用户编辑的过期文件', async () => {
+    const builder = createBuilder();
+    mockBuild.mockResolvedValueOnce({ outputFiles: [js, css] })
+      .mockResolvedValue({ outputFiles: [output(js.path, 'changed')] });
+    await builder.runBuild();
+    const write = fs.writeFile.bind(fs);
+    jest.spyOn(fs, 'writeFile').mockImplementationOnce(async (...args) => {
+      await write(css.path, 'user edit');
+      return write(...args);
+    });
+    await builder.runBuild();
+    expect(await fs.readFile(css.path)).toBe('user edit');
+  });
+
+  test('相同修改时间和长度的用户编辑不能被当成过期产物删除', async () => {
+    const builder = createBuilder();
+    mockBuild.mockResolvedValueOnce({ outputFiles: [js, css] });
+    await builder.runBuild();
+    const original = await fs.stats(css.path);
+    const edited = css.text.replace('red', 'tan');
+    await fs.writeFile(css.path, edited);
+    const stat = fs.stats.bind(fs);
+    jest.spyOn(fs, 'stats').mockImplementation(async (file) => file === css.path
+      ? original : stat(file));
+    await builder.runBuild();
+    expect(await fs.readFile(css.path)).toBe(edited);
+  });
+
+  test('未变化的输出跳过暂存与写入', async () => {
+    const builder = createBuilder();
+    await builder.runBuild();
+    const stage = jest.spyOn(fs, 'createTempDirectory');
+    await builder.runBuild();
+    expect(stage).not.toHaveBeenCalled();
+  });
+
   test('Worker 向调用方传播编译异常，成功时才返回成功标记', async () => {
     const { VirtualFileSystem } = await import('../src/VirtualFileSystem');
     jest.spyOn(VirtualFileSystem, 'init').mockResolvedValueOnce(fs);

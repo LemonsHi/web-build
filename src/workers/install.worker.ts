@@ -2,7 +2,7 @@ import { expose } from 'threads/worker';
 import { Buffer } from 'buffer';
 
 import { VirtualFileSystem } from '../VirtualFileSystem';
-import { PackageManager } from '../PackageManager';
+import { PackageManager, type PackageInfo } from '../PackageManager';
 import { Logger } from '../Logger';
 
 class InstallDependenciesWorker {
@@ -58,7 +58,7 @@ class InstallDependenciesWorker {
 
   async installDependencies(
     rootDir: string,
-    dependencies: [string, string, string],
+    dependencies: PackageInfo,
     options: Record<string, string>
   ) {
     if (!this.packageManager) {
@@ -66,13 +66,13 @@ class InstallDependenciesWorker {
     }
     // 调度器已核对持久缓存。复用线程时不能再命中上一轮安装的内存记录。
     this.packageManager.clearInstallCache();
-    await this.packageManager.installPackage(
+    const files = await this.packageManager.installPackageWithFiles(
       rootDir,
       dependencies,
       options,
       this.logger?.logStream
     );
-    return { success: true };
+    return { success: true, files };
   }
 
   /**
@@ -121,7 +121,7 @@ const exposedMethods = {
   /** 安装依赖 */
   installDependencies: (
     rootDir: string,
-    dependencies: [string, string, string],
+    dependencies: PackageInfo,
     options: Record<string, string>
   ) =>
     installDependenciesWorker.installDependencies(

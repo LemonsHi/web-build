@@ -67,6 +67,7 @@
     "worker-loader": "^3.0.8"
   },
   "dependencies": {
+    "@noble/hashes": "1.8.0",
     "browser-resolve": "^2.0.0",
     "browserfs": "^1.4.3",
     "buffer": "^6.0.3",

@@ -1,4 +1,5 @@
 import semver from 'semver';
+import { validPackageFiles, type PackageFiles } from '../PackageManager';
 import { PACKAGE_NAME, skipPackages } from '../PackageManager/constants';
 import type { Dependency, Package, WorkerThread } from './utils';
 
@@ -7,6 +8,8 @@ export interface Placement {
   parents: string[];
   pkg: Package;
   dependencies: Dependency[];
+  /** 仅安装缓存包含文件清单。缺失或损坏时仍跟踪目录，但不复用其内容。 */
+  files?: PackageFiles;
   /** 仅在切换源中途失败、旧包和新包共存时覆盖安装清单的默认来源。 */
   registry?: string;
 }
@@ -27,7 +30,9 @@ function validName(name: unknown): name is string {
 }
 
 function validPackage(value: unknown): value is Package {
-  return Array.isArray(value) && value.length === 3 && validName(value[0]) &&
+  return Array.isArray(value) && validName(value[0]) &&
+    (value.length === 3 ||
+      (value.length === 4 && typeof value[3] === 'string' && !!value[3].trim())) &&
     typeof value[1] === 'string' && !!semver.valid(value[1]) &&
     typeof value[2] === 'string' && value[2].length > 0;
 }
@@ -56,9 +61,13 @@ export function readPlacements(values: unknown, installed: boolean): Placement[]
       item = validPackage(value)
         ? { parents: [], pkg: value, dependencies: [] }
         : { parents: value?.parents, pkg: value?.pkg, dependencies: [], registry: value?.registry };
+      if (validPackageFiles(value?.files) && value.fileCount === value.files.length) {
+        item.files = value.files;
+      }
     }
     if (
       !validPackage(item?.pkg) ||
+      (!installed && item.files !== undefined) ||
       (item.registry !== undefined && (!installed || typeof item.registry !== 'string')) ||
       !Array.isArray(item.parents) || !item.parents.every(validName) ||
       !Array.isArray(item.dependencies) || !item.dependencies.every(validDependency) ||

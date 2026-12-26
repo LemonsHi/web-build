@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { spawn, Thread } from 'threads';
 import { VirtualFileSystem } from '../src/VirtualFileSystem';
 import { WebContainer } from '../src/WebContainer';
@@ -45,11 +46,11 @@ async function manifest(dependencies: Record<string, string>) {
   await fs.writeFile(root + '/package.json', JSON.stringify({ dependencies }));
 }
 
-function metadata(name: string, version: string, dependencies = {}) {
+function metadata(name: string, version: string, dependencies = {}, integrity?: string) {
   return new Response(JSON.stringify({
     'dist-tags': { latest: version },
     versions: {
-      [version]: { dist: { tarball: registry + '/' + name + '.tgz' }, dependencies },
+      [version]: { dist: { tarball: registry + '/' + name + '.tgz', integrity }, dependencies },
     },
   }));
 }
@@ -475,4 +476,126 @@ test('移除旧依赖失败后可以再次清理，且不重下已经安装的�
   await install();
   expect(await fs.exists(pkg)).toBe(false);
   expect(downloads).toEqual([]);
+});
+
+test('旧源不提供 integrity 时仍能只修复丢失或截断入口的包', async () => {
+  await manifest({ sample: '1', other: '1' });
+  const downloads = mockRegistry({ sample: { '1.0.0': {} }, other: { '1.0.0': {} } });
+  await install();
+  const reads = jest.spyOn(fs, 'readFile');
+  request.mockClear();
+  await install();
+  expect(request).not.toHaveBeenCalled();
+  expect(reads.mock.calls.some(([path]) => path.endsWith('.js'))).toBe(false);
+
+  downloads.length = 0;
+  await fs.deleteFile(pkg + '/index.js');
+  await install();
+  expect(downloads).toEqual(['sample@1.0.0']);
+  expect(await fs.readFile(pkg + '/index.js')).toBe('1.0.0');
+
+  await fs.writeFile(pkg + '/index.js', '');
+  await install();
+  expect(downloads).toEqual(['sample@1.0.0', 'sample@1.0.0']);
+  expect(await fs.readFile(pkg + '/index.js')).toBe('1.0.0');
+});
+
+test('只修复损坏的嵌套版本，失败后可以重试', async () => {
+  await manifest({ a: '1', sample: '1' });
+  const downloads = mockRegistry({
+    a: { '1.0.0': { sample: '2' } },
+    sample: { '1.0.0': {}, '2.0.0': {} },
+  });
+  await install();
+  const nested = root + '/node_modules/a/node_modules/sample';
+  await fs.writeFile(nested + '/index.js', '2');
+  downloads.length = 0;
+  request.mockResolvedValueOnce(new Response('', { status: 503 }));
+  await expect(install()).rejects.toThrow(/sample@2.*503/);
+  expect(await fs.readFile(pkg + '/index.js')).toBe('1.0.0');
+  expect(await fs.readFile(nested + '/index.js')).toBe('2');
+  await install();
+  expect(downloads).toEqual(['sample@2.0.0']);
+  expect(await fs.readFile(nested + '/index.js')).toBe('2.0.0');
+  request.mockClear();
+  await install();
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('文件清单丢失、条目减少或路径异常时按包重建缓存', async () => {
+  await manifest({ other: '1', sample: '1' });
+  const downloads = mockRegistry({ other: { '1.0.0': {} }, sample: { '1.0.0': {} } });
+  await install();
+  const file = root + '/.installCache';
+  for (const damage of ['legacy', 'truncated', 'invalid']) {
+    const cache = JSON.parse(await fs.readFile(file));
+    const sample = cache.packages.find((entry: { pkg: string[] }) => entry.pkg[0] === 'sample');
+    if (damage === 'legacy') delete sample.files;
+    if (damage === 'truncated') sample.files.pop();
+    if (damage === 'invalid') sample.files[1][0] = '../other/index.js';
+    await fs.writeFile(file, JSON.stringify(cache));
+    downloads.length = 0;
+    await install();
+    expect(downloads).toEqual(['sample@1.0.0']);
+  }
+});
+
+test('旧依赖图升级会重新获取 integrity，复用缓存修复时仍校验压缩包', async () => {
+  const content = await packageTarball('sample', '1.0.0', { 'index.js': 'verified' });
+  const digest = 'sha512-' + createHash('sha512').update(content).digest('base64');
+  request
+    .mockResolvedValueOnce(metadata('sample', '1.0.0'))
+    .mockResolvedValueOnce(await archive('1.0.0'))
+    .mockResolvedValueOnce(metadata('sample', '1.0.0', {}, digest))
+    .mockResolvedValueOnce(new Response(content));
+  await install();
+  const depPath = root + '/.depCache';
+  const legacy = JSON.parse(await fs.readFile(depPath));
+  delete legacy.version;
+  await fs.writeFile(depPath, JSON.stringify(legacy));
+  await install();
+  expect(request).toHaveBeenCalledTimes(4);
+  expect(await fs.readFile(pkg + '/index.js')).toBe('verified');
+  for (const cache of [depPath, root + '/.installCache']) {
+    expect(JSON.parse(await fs.readFile(cache)).packages[0].pkg[3]).toBe(digest);
+  }
+
+  await fs.deleteFile(pkg + '/index.js');
+  request.mockClear();
+  request.mockResolvedValueOnce(await archive('1.0.0')).mockResolvedValueOnce(new Response(content));
+  await expect(install()).rejects.toThrow(/integrity 校验失败/);
+  expect(await fs.exists(pkg + '/index.js')).toBe(false);
+  await install();
+  expect(await fs.readFile(pkg + '/index.js')).toBe('verified');
+  expect(request.mock.calls).toEqual([[registry + '/sample.tgz'], [registry + '/sample.tgz']]);
+});
+
+test('同版本同 URL 的 integrity 改变时不能复用旧文件，校验失败保留原包', async () => {
+  await manifest({ sample: 'latest' });
+  const old = await packageTarball('sample', '1.0.0', { 'index.js': 'old' });
+  const next = await packageTarball('sample', '1.0.0', { 'index.js': 'new' });
+  const digest = (data: Buffer) => 'sha256-' + createHash('sha256').update(data).digest('base64');
+  request
+    .mockResolvedValueOnce(metadata('sample', '1.0.0', {}, digest(old)))
+    .mockResolvedValueOnce(new Response(old))
+    .mockResolvedValueOnce(metadata('sample', '1.0.0', {}, digest(next)))
+    .mockResolvedValueOnce(new Response(old))
+    .mockResolvedValueOnce(metadata('sample', '1.0.0', {}, digest(next)))
+    .mockResolvedValueOnce(new Response(next));
+  await install();
+  await expect(install()).rejects.toThrow(/integrity 校验失败/);
+  expect(await fs.readFile(pkg + '/index.js')).toBe('old');
+  await install();
+  expect(await fs.readFile(pkg + '/index.js')).toBe('new');
+});
+
+test('入口损坏且修复请求失败后，移除依赖仍会删除受损目录', async () => {
+  mockRegistry({ sample: { '1.0.0': {} } });
+  await install();
+  await fs.deleteFile(pkg + '/index.js');
+  request.mockResolvedValueOnce(new Response('', { status: 503 }));
+  await expect(install()).rejects.toThrow(/503/);
+  await manifest({});
+  await install();
+  expect(await fs.exists(pkg)).toBe(false);
 });

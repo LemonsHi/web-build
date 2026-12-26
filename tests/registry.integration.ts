@@ -7,6 +7,7 @@ test('从公开 npm 注册表解析、下载和安装真实 tarball', async () =
   const manager = new PackageManager(fs);
   const { currentNpmInfo } = await manager.dependenciesAnylysis(['is-number', '7.0.0']);
   expect(currentNpmInfo.slice(0, 2)).toEqual(['is-number', '7.0.0']);
+  expect(currentNpmInfo[3]).toMatch(/^sha512-/);
   await manager.installPackage('/live', currentNpmInfo);
   const path = '/live/node_modules/is-number';
   expect(JSON.parse(await fs.readFile(path + '/package.json')).version).toBe('7.0.0');

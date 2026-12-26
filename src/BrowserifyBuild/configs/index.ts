@@ -17,14 +17,14 @@ interface Props {
   esbuildConfig?: BuildOptions;
   logStream?: Subject<ILogItem> | (() => Subject<ILogItem> | undefined);
   less?: LessCompiler;
+  fileList?: Set<string>;
 }
 
 export const esbuildConfig = ({
-  vfs, rootDir = ROOT_DIR, esbuildConfig: options = {}, logStream, less,
+  vfs, rootDir = ROOT_DIR, esbuildConfig: options = {}, logStream, less, fileList = new Set<string>(),
 }: Props): BuildOptions => {
   const { alias, external, plugins = [], define, ...rest } = options;
   const cwd = path.resolve('/', rootDir, options.absWorkingDir || '.');
-  const fileList = new Set<string>();
   const entryPoints = options.entryPoints ??
     (options.stdin ? undefined : ['src/index.jsx']);
   const namedEntries = entryPoints && (

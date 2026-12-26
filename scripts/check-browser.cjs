@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const os = require('node:os');
 const path = require('node:path');
 const { chromium } = require('playwright-core');
@@ -64,6 +65,44 @@ async function open(browser, directory) {
   return { page, errors, requests, workers };
 }
 
+// 直接测试生产包中两个依赖 Worker 之间的摘要传递和持久缓存修复。
+async function installation(page) {
+  const registry = 'https://packages.test';
+  const name = 'js-tokens';
+  const version = lock.packages['node_modules/' + name].version;
+  const headers = { 'access-control-allow-origin': '*' };
+  const body = execFileSync('tar', ['-czf', '-', '-C', path.join(root, 'node_modules', name), '.']);
+  const integrity = 'sha512-' + createHash('sha512').update(body).digest('base64');
+  let downloads = 0;
+  await page.route(registry + '/**', (route) => {
+    if (route.request().url() === registry + '/package.tgz') {
+      const bytes = Buffer.from(body);
+      if (++downloads === 1) bytes[4] ^= 1; // 仅改变 gzip 时间戳，内容仍能正常解压。
+      return route.fulfill({ headers, body: bytes });
+    }
+    return route.fulfill({ headers, json: { versions: {
+      [version]: { dist: { tarball: registry + '/package.tgz', integrity } },
+    } } });
+  });
+  await page.evaluate(async ({ registry, name, version }) => {
+    await box.mount({ 'package.json': {
+      fileType: 'document', content: JSON.stringify({ dependencies: { [name]: version } }),
+    } });
+    window.install = () => box.spawn('npm', ['install', '--registry=' + registry]);
+  }, { registry, name, version });
+  const install = () => page.evaluate(() => window.install());
+  const file = '/demo/node_modules/js-tokens/index.js';
+  await assert.rejects(install(), /integrity/);
+  assert.equal(await page.evaluate((file) => box.fs.exists(file), file), false);
+  await install();
+  await install();
+  assert.equal(downloads, 2);
+  await page.evaluate((file) => box.fs.deleteFile(file), file);
+  await install();
+  assert.equal(downloads, 3);
+  assert.equal(await page.evaluate((file) => box.fs.exists(file), file), true);
+}
+
 async function production(browser) {
   const { page, errors, requests, workers } = await open(browser, path.join(root, 'dist'));
   const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
@@ -87,15 +126,31 @@ async function production(browser) {
   const first = await build("import './demo.less'; console.log(1)");
   assert.deepEqual(first.outputs.sort(), ['/demo/dist/app.css', '/demo/dist/app.js']);
   await assert.rejects(build('const = ;'), /Expected identifier/);
+  await page.evaluate(() => box.mount({
+    'main.ts': { fileType: 'document', content: "import './demo.less'; console.log(1)" },
+  }));
+  // 让第二个产物与用户目录冲突，触发已写入 JS 的回滚。
+  const failed = await page.evaluate(async () => {
+    await box.fs.mkdir('/demo/dist/other.css');
+    const logs = [];
+    const error = await box.spawn('npm', ['run', 'build'], (log) => logs.push(log.message), {
+      entryPoints: ['main.ts'], outfile: 'dist/other.js', sourcemap: false,
+    }).then(() => '', (e) => e.message);
+    return { error, logs, exists: await box.fs.exists('/demo/dist/other.js') };
+  });
+  assert.match(failed.error, /产物路径不是文件/);
+  assert.equal(failed.exists, false);
+  assert.doesNotMatch(failed.logs.join(' '), /Build completed|Done in/);
   const last = await build('console.log(2)');
   assert.deepEqual(last.outputs, ['/demo/dist/app.js']);
   assert.equal(await page.evaluate(() => box.fs.exists('/demo/dist/app.css')), false);
   assert.match(await page.evaluate(() => box.fs.readFile('/demo/dist/app.js')), /console\.log\(2\)/);
+  await installation(page);
   await page.evaluate(() => box.dispose());
   assert.equal(requests.filter((url) => url === origin + '/local/esbuild.wasm').length, 1);
   assert.deepEqual(errors, []);
   await page.close();
-  console.log('README 示例、子路径、WASM 复用、失败恢复和产物清理通过');
+  console.log('README 示例、WASM 复用、产物回滚、包完整性和依赖修复通过');
 }
 
 async function preview(browser, directory) {
