@@ -2,17 +2,15 @@ const webpack = require('webpack');
 const path = require('path');
 const TerserPlugin = require('terser-webpack-plugin');
 
-console.log('NODE_ENV:', process.env.NODE_ENV);
-
 module.exports = {
-  mode: process.env.NODE_ENV === 'development' ? 'development' : 'production', // 根据环境变量设置模式
   output: {
     filename: (pathData) => {
       return pathData.chunk.name.includes('worker')
         ? 'workers/[name].bundle.js'
         : '[name].js';
     },
-    publicPath: '/',
+    publicPath: 'auto',
+    chunkFilename: 'chunks/[name].[contenthash:8].js',
     path: path.resolve(__dirname, '../dist'),
     globalObject: 'this',
     clean: false,
@@ -25,9 +23,7 @@ module.exports = {
   optimization: {
     minimize: false,
     minimizer: [
-      new TerserPlugin({
-        extractComments: false, // 禁止提取注释到单独的文件
-      }),
+      new TerserPlugin({ parallel: 2 }),
     ],
   },
   resolve: {
@@ -36,22 +32,22 @@ module.exports = {
       '@': path.resolve(__dirname, '../src'),
     },
     fallback: {
-      fs: require.resolve('browserify-fs'),
+      fs: path.resolve(__dirname, 'browser-fs.js'),
       path: require.resolve('path-browserify'),
       stream: require.resolve('stream-browserify'),
       vm: require.resolve('vm-browserify'),
-      buffer: require.resolve('buffer'),
+      buffer: require.resolve('buffer/'),
       os: require.resolve('os-browserify/browser'),
       process: require.resolve('process/browser'),
     },
   },
   plugins: [
     new webpack.ProvidePlugin({
-      process: 'process/browser',
+      process: require.resolve('process/browser'),
       Buffer: ['buffer', 'Buffer'],
     }),
     new webpack.DefinePlugin({
-      'process.env': JSON.stringify(process.env),
+      // webpack 的 mode 会注入 process.env.NODE_ENV，其他构建环境变量留在构建机上。
       'process.version': JSON.stringify('v14.17.0'), // 你可以根据需要设置 Node.js 版本
       'process.versions': JSON.stringify({
         node: '14.17.0', // 同上
@@ -64,21 +60,12 @@ module.exports = {
         test: /\.tsx?$/,
         exclude: /node_modules/,
         use: [
-          'babel-loader',
           {
             loader: 'ts-loader',
             options: {
-              transpileOnly: true, // 仅转译，加快构建速度
-              happyPackMode: true, // 开启多线程编译
+              transpileOnly: true,
+              compilerOptions: { target: 'es2020' },
             },
-          },
-        ],
-      },
-      {
-        test: /\.worker\.ts$/, // 匹配 worker 文件
-        use: [
-          {
-            loader: 'ts-loader', // 使用 ts-loader 进行编译
           },
         ],
       },

@@ -1,22 +1,28 @@
 .runContainer {
-  height: 100vh;
-  display: flex;
-  padding-bottom: 16px;
+  display: grid;
+  width: min(100%, 1320px);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  flex: 1;
+  min-height: 0;
+  box-sizing: border-box;
+  padding: 0 16px 16px;
 
   .item {
-    width: 620px;
-    max-width: 600px;
-    max-height: calc(100vh - 120px);
     border: 1px solid #d9d9d9;
     border-radius: 6px;
     padding: 16px;
-    overflow: scroll;
-  }
-  .previewContainer {
-    margin-right: 16px;
-    width: 620px;
+    overflow: auto;
   }
 
   .consoleContainer {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font: 13px/1.65 monospace;
+  }
+
+  @media (max-width: 760px) {
+    grid-template-columns: 1fr;
+    grid-template-rows: repeat(2, minmax(0, 1fr));
   }
 }

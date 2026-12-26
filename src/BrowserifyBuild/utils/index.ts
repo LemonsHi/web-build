@@ -1,29 +1,13 @@
-import { VirtualFileSystem } from '@/VirtualFileSystem';
+import type { VirtualFileSystem } from '../../VirtualFileSystem';
 
-export let browserMap: Record<string, any> = {};
-
-const extensions = [
-  '.js',
-  '.jsx',
-  '.ts',
-  '.tsx',
-  '.css',
-  '/index.js',
-  '/index.jsx',
-  '/index.ts',
-  '/index.tsx',
-  '/index.css',
-];
-
-// 用于解析路径时的辅助函数
 export const resolveWithExtensions = async (
   vfs: VirtualFileSystem,
-  basePath: string
+  basePath: string,
+  extensions = ['.js', '.jsx', '.ts', '.tsx', '.mjs', '.cjs', '.json', '.css']
 ) => {
-  for (const ext of extensions) {
-    const potentialPath = `${basePath}${ext}`;
-    if (await vfs.exists(potentialPath)) {
-      return potentialPath;
+  for (const base of [basePath, basePath + '/index']) {
+    for (const ext of extensions) {
+      if (await vfs.isFile(base + ext)) return base + ext;
     }
   }
   return null;

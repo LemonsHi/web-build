@@ -1,9 +1,9 @@
 import { expose } from 'threads/worker';
 import { Buffer } from 'buffer';
 
-import { VirtualFileSystem } from '@/VirtualFileSystem';
-import { PackageManager } from '@/PackageManager';
-import { Logger } from '@/Logger';
+import { VirtualFileSystem } from '../VirtualFileSystem';
+import { PackageManager } from '../PackageManager';
+import { Logger } from '../Logger';
 
 class InstallDependenciesWorker {
   /**
@@ -20,8 +20,6 @@ class InstallDependenciesWorker {
    * 日志记录器实例。
    */
   private logger: Logger | null = null;
-
-  private padding: boolean = false;
 
   constructor() {}
 
@@ -55,47 +53,26 @@ class InstallDependenciesWorker {
     /** step3: 初始化日志记录器 */
     this.logger = new Logger();
 
-    this.padding = false;
-
     return { success: true };
   }
 
-  /**
-   * 安装依赖项。
-   *
-   * @param dependencies - 一个包含两个字符串的数组，表示要安装的依赖项及其版本。
-   * @param options - 一个包含安装选项的对象。
-   * @param sharedArrayBuffer - 用于共享内存的 SharedArrayBuffer 实例。
-   * @returns 一个 Promise，表示安装过程的完成。
-   * @throws 如果安装过程中发生错误，则捕获并忽略异常。
-   */
   async installDependencies(
     rootDir: string,
     dependencies: [string, string, string],
     options: Record<string, string>
   ) {
-    try {
-      if (!this.packageManager) {
-        return;
-      }
-      const logStream = this.logger?.logStream;
-      await this.packageManager.installPackage(
-        rootDir,
-        dependencies,
-        options,
-        logStream
-      );
-      return { success: true };
-    } catch (e) {}
-  }
-
-  setPadding(padding: boolean) {
-    this.padding = padding;
-    return this.padding;
-  }
-
-  getPadding() {
-    return this.padding;
+    if (!this.packageManager) {
+      throw new Error('安装 Worker 尚未初始化');
+    }
+    // 调度器已核对持久缓存。复用线程时不能再命中上一轮安装的内存记录。
+    this.packageManager.clearInstallCache();
+    await this.packageManager.installPackage(
+      rootDir,
+      dependencies,
+      options,
+      this.logger?.logStream
+    );
+    return { success: true };
   }
 
   /**
@@ -152,11 +129,6 @@ const exposedMethods = {
       dependencies,
       options
     ),
-
-  setPadding: (padding: boolean) =>
-    installDependenciesWorker.setPadding(padding),
-
-  getPadding: () => installDependenciesWorker.getPadding(),
 };
 
 expose(exposedMethods);

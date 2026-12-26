@@ -6,7 +6,7 @@ const file: IFile = {
     fileType: 'document',
     content: `
 {
-  "name": "react_antd",
+  "name": "react_less",
   "version": "1.0.0",
   "description": "",
   "main": "index.js",

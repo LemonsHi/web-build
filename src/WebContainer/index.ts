@@ -1,245 +1,182 @@
-import { BuildOptions } from 'esbuild-wasm';
 import { Buffer } from 'buffer';
+import type { BuildOptions } from 'esbuild-wasm';
+import path from 'path-browserify';
 
-import { BrowserifyBuild, BuildType } from '@/BrowserifyBuild';
-import { MAX_WORKER_NUM, ROOT_DIR } from '@/constants';
-import { PackageManager } from '@/PackageManager';
-import { SpawnManager } from '@/SpawnManager';
-import { VirtualFileSystem } from '@/VirtualFileSystem';
-import { ILogItem } from '@/types';
+import { BrowserifyBuild, BuildType } from '../BrowserifyBuild';
+import { MAX_WORKER_NUM, ROOT_DIR } from '../constants';
+import { PackageManager } from '../PackageManager';
+import { SpawnManager } from '../SpawnManager';
+import { WorkerPool } from '../SpawnManager/utils';
+import { VirtualFileSystem } from '../VirtualFileSystem';
+import type { ILogItem } from '../types';
 
 export interface IFile {
   [filePath: string]: {
     fileType: 'document' | 'directory';
-    content?: string;
+    content?: string | Uint8Array;
     children?: IFile;
   };
 }
 
 export interface WebContainerConfig {
+  /** 单个安装阶段的并发上限。默认不超过 5。 */
   maxWorkers?: number;
   rootDir?: string;
   clearRootDir?: boolean;
   clearDistDir?: boolean;
   clearCache?: boolean;
   externalPath?: string[];
+  /** 与包内 esbuild-wasm 版本匹配的资源地址，相对地址以当前页面为基准。 */
+  wasmURL?: string;
 }
 
-/**
- * WebContainer 类用于管理虚拟文件系统、包管理器和构建工具。
- */
+export interface BuildOutput {
+  success: boolean;
+  outputs: string[];
+}
+
+/** 构建结果写入虚拟文件系统。插件函数无法通过 Worker 消息传输。 */
+export type ContainerBuildOptions = Omit<BuildOptions, 'plugins' | 'write'> & {
+  write?: false;
+};
+
+type LogHandler = (log: ILogItem) => void;
+
 export class WebContainer {
-  /**
-   * 虚拟文件系统实例。
-   */
-  public fs: VirtualFileSystem;
-
-  /**
-   * 静态虚拟文件系统实例。
-   */
   private static vfs: VirtualFileSystem;
+  private readonly packageManager: PackageManager;
+  private readonly browserifyBuild: BrowserifyBuild;
+  private readonly pool: WorkerPool;
+  private readonly maxWorkers: number;
+  private queue = Promise.resolve();
+  private closing?: Promise<void>;
 
-  /**
-   * 包管理器实例。
-   */
-  private packageManager: PackageManager;
-
-  /**
-   * Browserify 构建工具实例。
-   */
-  private browserifyBuild: BrowserifyBuild;
-
-  /**
-   * 最大 Worker 数量。
-   */
-  private maxWorkers: number;
-
-  /**
-   * 根目录。
-   */
-  private rootDir: string;
-
-  /**
-   * 构造函数，初始化 WebContainer 实例。
-   *
-   * @param vfs - 虚拟文件系统实例。
-   */
-  constructor(vfs: VirtualFileSystem, rootDir: string, maxWorkers?: number) {
-    /** 初始化虚拟文件系统 */
-    this.fs = vfs;
-
-    /** 初始化根目录 */
-    this.rootDir = rootDir;
-
-    /** 初始化最大 Worker 数量 */
-    const defaultMaxWorkers = navigator.hardwareConcurrency || MAX_WORKER_NUM;
-    this.maxWorkers = maxWorkers || defaultMaxWorkers;
-
-    /** 初始化包管理器 */
-    this.packageManager = new PackageManager(vfs);
-
-    /** 初始化 Browserify 构建工具 */
-    this.browserifyBuild = new BrowserifyBuild(BuildType.ESBUILD, vfs);
-
-    /** 初始化 Buffer */
-    window && (window.Buffer = Buffer);
-
-    console.log('[@ke/webContainer] 容器初始化成功！！');
+  constructor(
+    public readonly fs: VirtualFileSystem,
+    public readonly rootDir: string,
+    maxWorkers?: number,
+    wasmURL?: string
+  ) {
+    this.rootDir = path.resolve('/', rootDir);
+    const cores = globalThis.navigator?.hardwareConcurrency || MAX_WORKER_NUM;
+    this.maxWorkers = Number.isFinite(maxWorkers) && maxWorkers! >= 1
+      ? Math.floor(maxWorkers!)
+      : Math.min(cores, MAX_WORKER_NUM);
+    const url = wasmURL && typeof document !== 'undefined'
+      ? new URL(wasmURL, document.baseURI).href
+      : wasmURL;
+    this.pool = new WorkerPool(url);
+    this.packageManager = new PackageManager(fs);
+    this.browserifyBuild = new BrowserifyBuild(BuildType.ESBUILD, fs, url);
+    if (typeof window !== 'undefined') window.Buffer ??= Buffer;
   }
 
-  /**
-   * 异步启动 Web 容器的方法。
-   *
-   * @returns {Promise<WebContainer>} 返回一个 Promise，解析为 Web 容器实例。
-   * @throws {Error} 如果初始化 Web 容器失败，则抛出错误。
-   *
-   * @example
-   * ```typescript
-   * const webContainer = await WebContainer.boot();
-   * ```
-   */
-  static async boot(webContainerConfig?: WebContainerConfig) {
+  static async boot(config: WebContainerConfig = {}) {
     try {
-      /** step1: 初始化虚拟文件模块 */
-      this.vfs = await VirtualFileSystem.init();
-
-      /** step2: 创建根目录 */
-      const rootDir = webContainerConfig?.rootDir || ROOT_DIR;
-
-      /** step4: 清空根目录 */
-      webContainerConfig?.clearRootDir &&
-        (await this.vfs.exists(rootDir)) &&
-        (await this.empty(rootDir, webContainerConfig?.externalPath));
-
-      /** step5: 创建根目录 */
-      await this.vfs.mkdir(rootDir, { recursive: true });
-
-      /** step6: 清空 dist 目录 */
-      webContainerConfig?.clearDistDir &&
-        (await this.vfs.exists(`${rootDir}/dist`)) &&
-        (await this.empty(`${rootDir}/dist`));
-
-      /** step7: 清空缓存 */
-      if (webContainerConfig?.clearCache) {
-        const depCacheExists = await this.vfs.exists(`${rootDir}/.depCache`);
-        const installCacheExists = await this.vfs.exists(
-          `${rootDir}/.installCache`
-        );
-
-        depCacheExists && (await this.vfs.deleteFile(`${rootDir}/.depCache`));
-        installCacheExists &&
-          (await this.vfs.deleteFile(`${rootDir}/.installCache`));
+      const fs = await VirtualFileSystem.init();
+      const root = path.resolve('/', config.rootDir || ROOT_DIR);
+      if (config.clearRootDir && await fs.exists(root)) {
+        await fs.empty(root, config.externalPath);
       }
-
-      /** step8: 返回 Web 容器实例 */
-      return new WebContainer(
-        this.vfs,
-        rootDir,
-        webContainerConfig?.maxWorkers
-      );
-    } catch (e: any) {
-      throw new Error(`初始化 Web 容器失败: ${e?.message}`);
+      await fs.mkdir(root, { recursive: true });
+      const dist = path.join(root, 'dist');
+      if (config.clearDistDir && await fs.exists(dist)) await fs.empty(dist);
+      if (config.clearCache) {
+        for (const name of ['.depCache', '.installCache']) {
+          const file = path.join(root, name);
+          if (await fs.exists(file)) await fs.deleteFile(file);
+        }
+      }
+      this.vfs = fs;
+      return new WebContainer(fs, root, config.maxWorkers, config.wasmURL);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`初始化 Web 容器失败: ${reason}`);
     }
   }
 
-  /**
-   * 清空指定目录的内容。
-   *
-   * @param dirPath - 要清空的目录路径。
-   * @param external - 可选参数，外部资源数组。
-   * @returns 如果操作失败，返回一个被拒绝的 Promise。
-   */
   static async empty(dirPath: string, external?: string[]) {
-    try {
-      await this.vfs.empty(dirPath, external);
-    } catch (e) {
-      return Promise.reject(e);
-    }
+    await this.vfs.empty(dirPath, external);
   }
 
-  /**
-   * 清空指定目录的内容。
-   *
-   * @param dirPath - 要清空的目录路径。
-   * @param external - 可选参数，外部资源数组。
-   * @returns 如果操作失败，返回一个被拒绝的 Promise。
-   */
-  async clearDir(dirPath: string, external?: string[]) {
-    try {
-      await this.fs.empty(dirPath, external);
-    } catch (e) {
-      return Promise.reject(e);
-    }
+  /** 保持同一容器内操作的提交顺序。失败会返回给本次调用者，下一次仍可重试。 */
+  private enqueue<T>(run: () => Promise<T>): Promise<T> {
+    if (this.closing) return Promise.reject(new Error('容器已关闭'));
+    const result = this.queue.then(run);
+    this.queue = result.then(() => undefined, () => undefined);
+    return result;
   }
 
-  /**
-   * 挂载文件到指定路径。
-   *
-   * @param files - 要挂载的文件对象，包含文件类型、内容和子文件。
-   * @param path - 可选的路径，默认为空字符串。
-   * @returns 一个 Promise，当所有文件和目录都被写入时解决。
-   */
-  public async mount(files: IFile, path?: string) {
-    const fileNames = Object.keys(files);
-    const _path = path || this.rootDir;
-
-    for (let i = 0, { length } = fileNames; i < length; i++) {
-      const { fileType, content = '', children } = files[fileNames[i]];
-
-      if (fileType === 'document') {
-        await this.fs.writeFile(`${_path}/${fileNames[i]}`, content);
-      } else if (fileType === 'directory') {
-        await this.fs.mkdir(`${_path}/${fileNames[i]}`, { recursive: true });
-        children && (await this.mount(children, `${_path}/${fileNames[i]}`));
-      }
-    }
+  clearDir(dirPath: string, external?: string[]) {
+    return this.enqueue(() => this.fs.empty(dirPath, external));
   }
 
-  /**
-   * 异步执行指定命令。
-   *
-   * @param command - 要执行的命令，例如 'npm' 或 'echo'。
-   * @param args - 命令的参数数组（可选）。
-   * @param subscribe - 一个回调函数，用于接收命令执行过程中的日志输出（可选）。
-   * @returns 一个 Promise，表示命令执行的结果。
-   */
-  public async spawn(
+  mount(files: IFile, directory = this.rootDir) {
+    return this.enqueue(async () => {
+      const batch = this.fs.createWriteBatch();
+      const visit = async (tree: IFile, dir: string) => {
+        for (const [name, item] of Object.entries(tree)) {
+          const file = path.join(dir, name);
+          if (item.fileType === 'directory') {
+            await batch.mkdir(file);
+            if (item.children) await visit(item.children, file);
+          } else {
+            const content = item.content ?? '';
+            if (typeof content === 'string' && await this.fs.isFile(file) &&
+                await this.fs.readFile(file) === content) continue;
+            await batch.writeFile(file, content);
+          }
+        }
+      };
+      await visit(files, directory);
+    });
+  }
+
+  spawn(
+    command: 'npm',
+    args: ['run', 'build'],
+    subscribe?: LogHandler,
+    config?: ContainerBuildOptions
+  ): Promise<BuildOutput>;
+  spawn(command: 'npm', args: ['install', ...string[]], subscribe?: LogHandler): Promise<void>;
+  spawn(
     command: string,
     args?: string[],
-    subscribe?: (log: ILogItem) => void,
-    config?: BuildOptions
+    subscribe?: LogHandler,
+    config?: ContainerBuildOptions
+  ): Promise<BuildOutput | void>;
+  spawn(
+    command: string,
+    args: string[] = [],
+    subscribe?: LogHandler,
+    config?: ContainerBuildOptions
   ) {
-    switch (command) {
-      case 'npm': {
-        return new SpawnManager(
-          'npm',
-          [...(args || [])],
-          this.fs,
-          this.rootDir,
-          this.maxWorkers
-        ).startManage(config, subscribe);
-      }
-      case 'echo': {
-        // return new Spawn('echo', [...(args || [])]).startManage(subscribe);
-      }
-    }
+    const task = new SpawnManager(
+      command, [...args], this.fs, this.rootDir, this.maxWorkers, this.pool
+    );
+    return this.enqueue(async () => {
+      if (command !== 'npm') throw new Error(`不支持的命令: ${command}`);
+      return task.startManage(config, subscribe);
+    });
   }
 
-  /**
-   * 获取当前的包管理器实例。
-   *
-   * @returns 返回当前的包管理器实例。
-   */
-  public getPackageManager() {
+  /** 等待已提交的操作结束，释放编译上下文和所有 Worker。重复调用安全。 */
+  dispose(): Promise<void> {
+    return this.closing ??= this.queue.then(async () => {
+      try {
+        await this.pool.dispose();
+      } finally {
+        await this.browserifyBuild.dispose();
+        this.packageManager.clearInstallCache();
+      }
+    });
+  }
+
+  getPackageManager() {
     return this.packageManager;
   }
 
-  /**
-   * 获取 Browserify 构建实例。
-   *
-   * @returns 返回 Browserify 构建实例。
-   */
-  public getBrowserifyBuild() {
+  getBrowserifyBuild() {
     return this.browserifyBuild;
   }
 }

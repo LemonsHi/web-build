@@ -1,16 +1,52 @@
-import pako from 'pako';
-import tar from 'tar-stream';
 import semver from 'semver';
 import { Subject } from 'rxjs';
 import path from 'path-browserify';
 
-import { VirtualFileSystem } from '@/VirtualFileSystem';
-
-import { skipPackages } from './constants';
-
+import { VirtualFileSystem } from '../VirtualFileSystem';
 import { Logger } from '../Logger';
 import { ROOT_DIR } from '../constants';
 import { ILogItem } from '../types';
+import { DEFAULT_REGISTRY, PACKAGE_NAME } from './constants';
+
+interface PackageMetadata {
+  'dist-tags'?: Record<string, string>;
+  versions: Record<
+    string,
+    {
+      dist?: { tarball?: string };
+      dependencies?: Record<string, string>;
+    }
+  >;
+}
+
+function matchesPackage(
+  pkg: { name?: string; version?: string },
+  name: string,
+  version: string
+) {
+  return (
+    pkg?.name === name &&
+    typeof pkg.version === 'string' &&
+    semver.satisfies(pkg.version, version)
+  );
+}
+
+/** 容器可能在安装后清理或替换过 node_modules，不能仅依赖缓存记录。 */
+export async function installedVersionMatches(
+  vfs: VirtualFileSystem,
+  rootDir: string,
+  [name, version]: [string, string, ...string[]]
+) {
+  try {
+    const file = path.join(rootDir || '/', 'node_modules', name, 'package.json');
+    return matchesPackage(JSON.parse(await vfs.readFile(file)), name, version);
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as { code?: string }).code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+}
 
 /**
  * PackageManager 类用于管理虚拟文件系统中的依赖包。
@@ -23,229 +59,85 @@ import { ILogItem } from '../types';
  * - 安装指定的依赖包及其依赖项。
  */
 export class PackageManager {
-  private vfs: VirtualFileSystem;
-  private cachePackages: Set<string>;
-  private installedPackages: Set<string>;
+  // 相同目标只保留当前版本。并发请求共享同一次写入，失败后可重试。
+  private installs = new Map<string, { source: string; result: Promise<void> }>();
 
-  constructor(vfs: VirtualFileSystem) {
-    this.vfs = vfs;
-    this.installedPackages = new Set();
-    this.cachePackages = new Set();
+  constructor(private vfs: VirtualFileSystem) {}
+
+  /** 上层已按注册表和安装清单核对过缓存时，重新执行交给该 Worker 的任务。 */
+  clearInstallCache(): void {
+    this.installs.clear();
   }
 
-  /**
-   * 获取指定包的元数据。
-   *
-   * @param packageName - 包的名称。
-   * @param version - 包的版本，默认为 'latest'。
-   * @returns 一个包含包元数据的 Promise 对象。
-   * @throws 如果无法获取包信息，则抛出错误。
-   */
-  private async getPackageMetadata(
-    packageName: string,
-    version: string = 'latest',
-    options?: Record<string, string>
-  ): Promise<any> {
-    try {
-      /** step1: 获取依赖包元信息 */
-      const encodedPackageName = encodeURIComponent(packageName);
-      const url = `${
-        options?.registry || 'https://registry.npmjs.org'
-      }/${encodedPackageName}/${version.replace(/^[~^]/, '')}`;
-      const response = await fetch(url);
-
-      /** step2: 获取失败报错 */
-      if (!response.ok) {
-        throw new Error(
-          `无法获取包信息：${response.status} ${response.statusText}`
-        );
-      }
-
-      /** step3: 返回元信息 */
-      const metadata = await response.json();
-      return metadata;
-    } catch (e) {
-      return Promise.reject(e);
-    }
-  }
-
-  private arrayBufferToBase64(buffer: ArrayBuffer) {
-    let binary = '';
-    const bytes = new Uint8Array(buffer);
-    const len = bytes.byteLength;
-    for (let i = 0; i < len; i++) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary); // 浏览器内置的 Base64 编码方法
-  }
-
-  /**
-   * 下载并解压 tarball 文件。
-   *
-   * @param tarballUrl - tarball 文件的 URL。
-   * @param packageName - 包的名称。
-   * @returns 一个 Promise 对象，在操作完成时解析为 void。
-   * @throws 如果下载 tarball 失败，则抛出错误。
-   */
+  /** 在下载、解压和校验完成后才替换旧包。 */
   private async downloadAndExtractTarball(
-    rootDir: string,
+    target: string,
     tarballUrl: string,
-    packageName: string
+    name: string,
+    version: string
   ): Promise<void> {
+    const [response, { extractPackage }] = await Promise.all([
+      fetch(tarballUrl),
+      import(/* webpackChunkName: "archive" */ './archive'),
+    ]);
+    if (!response.ok) {
+      throw new Error(
+        `无法下载 tarball：${response.status} ${response.statusText}`
+      );
+    }
+
+    // 暂存目录与目标包在同一个虚拟文件系统，保留旧包直到新包写完并通过校验。
+    const work = await this.vfs.createTempDirectory(path.dirname(target));
+    const staged = path.join(work, 'new');
+    const backup = path.join(work, 'old');
+    let hasBackup = false;
     try {
-      /** step1: 下载 tarball */
-      const response = await fetch(tarballUrl);
-
-      /** step2: 下载失败报错 */
-      if (!response.ok) {
-        throw new Error(
-          `无法下载 tarball：${response.status} ${response.statusText}`
-        );
+      await extractPackage(response, this.vfs, staged);
+      const manifest = path.join(staged, 'package.json');
+      if (
+        !(await this.vfs.exists(manifest)) ||
+        !matchesPackage(
+          JSON.parse(await this.vfs.readFile(manifest)),
+          name,
+          semver.validRange(version) || '*'
+        )
+      ) {
+        throw new Error(`压缩包与请求的 ${name}@${version} 不一致`);
       }
 
-      /** step3: 解压 tarball */
-      const arrayBuffer = await response.arrayBuffer();
-      const untarredFiles = await this.untarGzip(arrayBuffer);
-
-      /** step4: 将解压后的文件写入虚拟文件系统 */
-      for (const file of untarredFiles) {
-        const filePath = `${
-          rootDir ? `${rootDir}` : ''
-        }/node_modules/${packageName}/${file.path}`;
-
-        // 确保目录存在
-        await this.vfs.mkdir(
-          file.type === 'directory' ? file.type : path.dirname(filePath),
-          { recursive: true }
-        );
-
-        // 写入文件
-        file.type !== 'directory' &&
-          (await this.vfs.writeFile(
-            filePath,
-            file.content,
-            file?.isImage ? 'binary' : 'utf-8'
-          ));
-      }
-    } catch (e) {
-      return Promise.reject(e);
-    }
-  }
-
-  /**
-   * 判断文件是否为二进制类型（例如图片）。
-   *
-   * @param type - tar 头信息中的类型字段。
-   * @param path - 文件的相对路径。
-   * @returns 如果是二进制类型则返回 true，否则返回 false。
-   */
-  private isBinaryType(type: string | undefined | null, path: string): boolean {
-    if (!type) return false;
-
-    // 基于 tar 头信息的类型字段判断
-    const binaryTypes = ['file', 'image', 'application']; // 根据需要扩展
-    if (binaryTypes.includes(type.toLowerCase())) {
-      // 基于文件扩展名判断
-      const binaryExtensions = [
-        '.png',
-        '.jpg',
-        '.jpeg',
-        '.gif',
-        '.bmp',
-        '.webp',
-        '.svg',
-        '.ico',
-      ];
-      return binaryExtensions.some((ext) => path.toLowerCase().endsWith(ext));
-    }
-    return false;
-  }
-
-  /**
-   * 解压 gzip 格式的 ArrayBuffer 并返回包含文件路径和内容的数组。
-   * 对于图片等二进制文件，使用 Uint8Array 存储内容。
-   *
-   * @param arrayBuffer - 要解压的 gzip 格式的 ArrayBuffer。
-   * @returns 一个 Promise，解析为包含文件路径和内容的对象数组。
-   */
-  private async untarGzip(arrayBuffer: ArrayBuffer): Promise<
-    Array<{
-      path: string;
-      content: string | Buffer;
-      type: string | undefined | null;
-      isImage?: boolean;
-    }>
-  > {
-    /** step1: 解压 gzip */
-    const gunzippedData = pako.ungzip(new Uint8Array(arrayBuffer));
-
-    /** step2: 初始化 tar 解压器 */
-    const extract = tar.extract();
-    const files: Array<{
-      path: string;
-      content: string | Buffer;
-      type: string | undefined | null;
-      isImage?: boolean;
-    }> = [];
-
-    /** step3: 开始解压 */
-    return new Promise((resolve, reject) => {
-      /** step3.1: 监听 entry 事件  */
-      extract.on('entry', (header, stream, next) => {
-        const chunks: Uint8Array[] = [];
-
-        /** step3.1.1: 将数据块收集到 chunks 数组中 */
-        stream.on('data', (chunk) => chunks.push(chunk));
-
-        /** step3.1.2: 表示文件内容已经读取完毕，进行后续处理 */
-        stream.on('end', () => {
-          const totalLength = chunks.reduce(
-            (sum, chunk) => sum + chunk.length,
-            0
-          );
-          const merged = new Uint8Array(totalLength);
-          let offset = 0;
-          for (const chunk of chunks) {
-            merged.set(chunk, offset);
-            offset += chunk.length;
-          }
-
-          const relativePath = header.name.replace(/^package\//, '');
-          let content: string | Buffer;
-          let isImage = false;
-
-          // 判断文件类型是否为图片或其他二进制类型
-          if (this.isBinaryType(header.type, relativePath)) {
-            // 对于二进制文件，直接使用 Uint8Array
-            content = Buffer.from(merged);
-            isImage = true;
-          } else {
-            // 对于文本文件，使用 TextDecoder 解码为字符串
-            content = new TextDecoder('utf-8').decode(merged);
-          }
-
-          files.push({
-            path: relativePath,
-            content,
-            type: header.type,
-            isImage,
-          });
-          next();
-        });
-
-        /** step3.1.3: 监听错误事件 */
-        stream.on('error', (err) => reject(err));
+      const current = await this.vfs.stats(target).catch((error) => {
+        if (error.code !== 'ENOENT') throw error;
       });
-
-      /** step3.2: 监听 finish 事件  */
-      extract.on('finish', () => resolve(files));
-
-      /** step3.3: 监听 error 事件  */
-      extract.on('error', (err) => reject(err));
-
-      /** step3.4: 开始解压  */
-      extract.end(gunzippedData);
-    });
+      if (current) {
+        if (!current.isDirectory()) {
+          throw new Error(`安装目标不是目录: ${target}`);
+        }
+        await this.vfs.rename(target, backup);
+        hasBackup = true;
+      }
+      try {
+        await this.vfs.rename(staged, target);
+      } catch (error) {
+        if (hasBackup) {
+          try {
+            await this.vfs.rename(backup, target);
+          } catch (restoreError) {
+            throw new Error(`恢复失败，已保留旧包 ${backup}：${restoreError}`);
+          }
+          hasBackup = false;
+        }
+        throw error;
+      }
+      hasBackup = false;
+    } finally {
+      // 恢复失败时保留备份，禁止误删仅存的旧版本。
+      if (!hasBackup) {
+        // 清理失败不应覆盖安装错误，也不能让已经切换成功的版本被误判为失败。
+        await this.vfs.removeDirectory(work).catch((error) => {
+          console.warn(`无法清理安装暂存目录 ${work}`, error);
+        });
+      }
+    }
   }
 
   /**
@@ -257,89 +149,88 @@ export class PackageManager {
   private async resolveDependencyVersion(
     packageName: string,
     versionRange: string,
-    options?: Record<string, string>
+    options?: Record<string, string>,
+    additionalRanges: string[] = []
   ) {
-    try {
-      /** step1: 获取 NPM registry 中的包信息 */
-      const url = `${
-        options?.registry || 'https://registry.npmjs.org'
-      }/${encodeURIComponent(packageName)}`;
-
-      const response = await fetch(url);
-
-      if (!response.ok) {
-        throw new Error(`无法获取 ${packageName} 的元数据`);
-      }
-
-      /** step2: 获取所有版本号 */
-      const metadata = await response.json();
-      const versions = Object.keys(metadata.versions); // 获取所有版本号
-
-      /** step3: 使用 semver 找到满足版本范围的最新版本 */
-      const resolvedVersion = semver.maxSatisfying(versions, versionRange);
-      if (!resolvedVersion) {
-        throw new Error(`未找到符合版本范围 "${versionRange}" 的版本`);
-      }
-
-      return {
-        packageName,
-        resolvedVersion,
-        dependencies: metadata.versions?.[resolvedVersion]?.dependencies,
-        tarballUrl: metadata.versions?.[resolvedVersion]?.dist.tarball,
-      };
-    } catch (e) {
-      return Promise.reject(e);
+    const registry = options?.registry || DEFAULT_REGISTRY;
+    const response = await fetch(`${registry}/${encodeURIComponent(packageName)}`);
+    if (!response.ok) {
+      throw new Error(`无法获取包信息：${response.status} ${response.statusText}`);
     }
+
+    const metadata: PackageMetadata = await response.json();
+    const [first, ...others] = [versionRange, ...additionalRanges].map(
+      (range) => metadata['dist-tags']?.[range] || range
+    );
+    const versions = Object.keys(metadata.versions);
+    const candidates = others.length
+      ? versions.filter((version) =>
+          others.every((range) => semver.satisfies(version, range))
+        )
+      : versions;
+    // 无公共版本时由调度器为不兼容的分支分别安装嵌套版本。
+    const resolvedVersion =
+      semver.maxSatisfying(candidates, first) ||
+      (others.length ? semver.maxSatisfying(versions, first) : null);
+    if (!resolvedVersion || !metadata.versions[resolvedVersion]) {
+      throw new Error(`未找到符合版本范围 "${versionRange}" 的版本`);
+    }
+
+    const { dist, dependencies = {} } = metadata.versions[resolvedVersion];
+    if (!dist?.tarball) {
+      throw new Error(`${packageName}@${resolvedVersion} 缺少 tarball 地址`);
+    }
+    return { resolvedVersion, dependencies, tarballUrl: dist.tarball };
   }
 
-  /**
-   * 安装指定的依赖包
-   */
+  /** 安装指定的依赖包。 */
   public async installPackage(
     rootDir: string = ROOT_DIR,
     packageInfo: [string, string, string],
     options?: Record<string, string>,
     logStream?: Subject<ILogItem>
-  ): Promise<void | [string, string][]> {
-    const [pkgName, pkgVersion = 'latest', tarballUrl] = packageInfo;
+  ): Promise<void> {
+    const [pkgName, pkgVersion = 'latest', url] = packageInfo;
+    const key = `${pkgName}@${pkgVersion}`;
     try {
-      /** step1: 共享内存 */
-      const key = `${pkgName}@${pkgVersion}`;
-
-      /** step2: 检查依赖是否已安装 */
-      if (
-        // (sharedArray && SharedHashMap.has(pkgName, MAX_SIZE, sharedArray)) ||
-        this.installedPackages.has(pkgName) ||
-        skipPackages.some((pkg) => pkgName.includes(pkg))
-      ) {
-        logStream && Logger.log(logStream, `hit cache ${key}`);
-        return;
+      if (!PACKAGE_NAME.test(pkgName)) throw new Error('无效的包名');
+      const { resolvedVersion, tarballUrl } = url
+        ? { resolvedVersion: pkgVersion, tarballUrl: url }
+        : await this.resolveDependencyVersion(pkgName, pkgVersion, options);
+      const target = path.join(rootDir || '/', 'node_modules', pkgName);
+      const source = JSON.stringify([
+        options?.registry || DEFAULT_REGISTRY,
+        resolvedVersion,
+        tarballUrl,
+      ]);
+      const current = this.installs.get(target);
+      if (current?.source === source) {
+        await current.result;
+        if (await installedVersionMatches(this.vfs, rootDir, [pkgName, resolvedVersion])) {
+          logStream && Logger.log(logStream, `hit cache ${key}`);
+          return;
+        }
       }
 
-      /** step4: 标记为安装中 */
-      this.installedPackages.add(pkgName);
-
-      /** step5: 下载并解压依赖 */
-      const _talballUrl =
-        tarballUrl ||
-        (await this.getPackageMetadata(pkgName, pkgVersion, options)).dist
-          .tarball;
-
-      await this.downloadAndExtractTarball(rootDir, _talballUrl, pkgName);
-
-      logStream &&
-        Logger.log(
-          logStream,
-          `install npm done ${key}: ${pkgName}@${pkgVersion}`
-        );
-    } catch (error: any) {
-      logStream &&
-        Logger.log(
-          logStream,
-          `安装失败：${pkgName}@${pkgVersion}，错误信息：${error.message}`,
-          'error'
-        );
-      throw new Error(`安装失败：${pkgName}@${pkgVersion}，${error.message}`);
+      // 同一目录的不同版本串行写入，避免相互覆盖。
+      const install = () =>
+        this.downloadAndExtractTarball(target, tarballUrl, pkgName, resolvedVersion);
+      const result = current ? current.result.then(install, install) : install();
+      this.installs.set(target, { source, result });
+      try {
+        await result;
+      } catch (error) {
+        if (this.installs.get(target)?.result === result) {
+          this.installs.delete(target);
+        }
+        throw error;
+      }
+      logStream && Logger.log(logStream, `install npm done ${key}`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const message = `安装失败：${key}，${reason}`;
+      logStream && Logger.log(logStream, message, 'error');
+      throw new Error(message);
     }
   }
 
@@ -347,39 +238,28 @@ export class PackageManager {
   async dependenciesAnylysis(
     pkgInfo: [string, string],
     options?: Record<string, string>,
-    logStream?: Subject<ILogItem>
-  ) {
-    const [pkgName, pkgVersion = 'latest'] = pkgInfo || [];
+    logStream?: Subject<ILogItem>,
+    additionalRanges?: string[]
+  ): Promise<{
+    currentNpmInfo: [string, string, string];
+    dependencies: [string, string][];
+  }> {
+    const [pkgName, pkgVersion = 'latest'] = pkgInfo;
+    const key = `${pkgName}@${pkgVersion}`;
     try {
-      if (this.cachePackages.has(pkgName)) {
-        return;
-      }
-
-      /** step1: 解析版本号 */
-      logStream && Logger.log(logStream, `开始分析: ${pkgName}`);
-      const mateData = await this.resolveDependencyVersion(
-        pkgName,
-        pkgVersion,
-        options
-      );
-
-      /** step3: 分析子依赖 */
-      const depNames = Object.keys(mateData?.dependencies || {});
-      logStream && Logger.log(logStream, `分析结束: ${pkgName}`);
-
+      logStream && Logger.log(logStream, `开始分析: ${key}`);
+      const { resolvedVersion, dependencies, tarballUrl } =
+        await this.resolveDependencyVersion(pkgName, pkgVersion, options, additionalRanges);
+      logStream && Logger.log(logStream, `分析结束: ${key}`);
       return {
-        currentNpmInfo: [
-          mateData.packageName,
-          mateData.resolvedVersion,
-          mateData.tarballUrl,
-        ],
-        dependencies: depNames.map<[string, string]>((depName) => [
-          depName,
-          mateData?.dependencies?.[depName],
-        ]),
+        currentNpmInfo: [pkgName, resolvedVersion, tarballUrl],
+        dependencies: Object.entries(dependencies),
       };
-    } catch (e: any) {
-      throw new Error(`依赖分析失败：${e.message || e?.toString?.()}`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      const message = `依赖分析失败：${key}，${reason}`;
+      logStream && Logger.log(logStream, message, 'error');
+      throw new Error(message);
     }
   }
 }
