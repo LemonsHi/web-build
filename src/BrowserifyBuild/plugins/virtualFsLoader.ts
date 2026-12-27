@@ -6,7 +6,7 @@ import type { IPlugin } from '../../types';
 import { ROOT_DIR } from '../../constants';
 import { createPackageResolver } from '../resolution/exports';
 import { readTsPaths } from '../resolution/tsconfig';
-import { resolveWithExtensions, splitSpecifier } from '../utils';
+import { createFileResolver, splitSpecifier } from '../utils';
 
 const namespace = 'virtual-fs';
 const loaderByExtension: Record<string, Loader> = {
@@ -25,26 +25,22 @@ export const virtualFsLoader = (
   const { external = [], alias = {}, loader = {}, resolveExtensions } = options;
   const aliases = Object.keys(alias).sort((a, b) => b.length - a.length);
   const cache = new Map<string, Promise<string>>();
+  const files = createFileResolver(vfs, resolveExtensions);
   let resolvePackage: ReturnType<typeof createPackageResolver>;
   let paths: Awaited<ReturnType<typeof readTsPaths>>;
-
-  async function localFile(base: string) {
-    if (await vfs.isFile(base)) return base;
-    return resolveWithExtensions(vfs, base, resolveExtensions);
-  }
 
   async function resolve(dir: string, id: string, kind: ImportKind, aliased: boolean) {
     const local = path.isAbsolute(id) || /^\.{1,2}(\/|$)/.test(id);
     if (local || kind === 'entry-point' || kind === 'url-token' || kind === 'import-rule') {
       const base = path.resolve(dir, id);
-      const file = await localFile(base);
+      const file = await files.localFile(base);
       if (file) return file;
       if (local) throw new Error(`无法解析模块：${base}`);
     }
     // 项目路径映射不能改变依赖包内部的导入，也不再次改写显式 alias 的结果。
     if (!aliased && paths && !dir.split('/').includes('node_modules')) {
       for (const candidate of paths(id)) {
-        const file = await localFile(candidate);
+        const file = await files.localFile(candidate);
         if (file) return file;
       }
     }
@@ -56,9 +52,13 @@ export const virtualFsLoader = (
     setup(build) {
       // 增量重建会复用插件实例，挂载的文件和依赖版本则可能已经变化。
       build.onStart(async () => {
-        cache.clear();
-        resolvePackage = createPackageResolver(vfs, options);
+        resolvePackage = createPackageResolver(vfs, options, files);
         paths = await readTsPaths(vfs, rootDir, options);
+      });
+      // 及时释放大目录清单，不能让增量上下文在两次构建之间一直持有它们。
+      build.onEnd(() => {
+        cache.clear();
+        files.clear();
       });
       build.onResolve({ filter: /.*/ }, async (args) => {
         if (external.some((pattern) => args.path === pattern || args.path.startsWith(pattern + '/'))) {

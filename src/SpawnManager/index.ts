@@ -4,7 +4,7 @@ import InstallWorker from 'worker-loader!../workers/install.worker.ts';
 import NpmWorker from 'worker-loader!../workers/npm.worker.ts';
 
 import { MAX_WORKER_NUM } from '../constants';
-import { installedVersionMatches, validPackageFiles } from '../PackageManager';
+import { checkInstalledPackages, installedVersionMatches, validPackageFiles } from '../PackageManager';
 import { DEFAULT_REGISTRY } from '../PackageManager/constants';
 import { VirtualFileSystem } from '../VirtualFileSystem';
 import { Dependency, LogHandler, runTasks, WorkerPool } from './utils';
@@ -153,33 +153,40 @@ export class SpawnManager {
     const previous = new Map(cache?.packages.map((item) => [packageKey(item), item]));
     const retained = new Map<string, Placement>();
     const damaged = new Set<string>();
-    const pending = new Map<number, Placement[]>();
+    const pending: Placement[][] = [];
 
     // 父目录被整体替换时，其中的嵌套包也必须重装，即使子包版本没有变化。
-    const ordered = [...packages].sort((a, b) => a.parents.length - b.parents.length);
-    for (const item of ordered) {
-      const { parents, pkg } = item;
-      const key = packageKey(item);
-      const old = previous.get(key);
-      previous.delete(key);
-      if (
-        (old?.registry ?? cache?.registry) === registry &&
-        old?.pkg[1] === pkg[1] && old.pkg[2] === pkg[2] && old.pkg[3] === pkg[3] &&
-        (!parents.length || retained.has(placementKey(parents)))
-      ) {
-        if (old.files && await installedVersionMatches(
-          this.vfs, this.parentDirectory(parents), pkg, old.files
-        )) {
-          retained.set(key, { ...item, files: old.files });
-          continue;
+    const levels: Placement[][] = [];
+    for (const item of packages) (levels[item.parents.length] ??= []).push(item);
+    for (const level of levels) {
+      const checks = [];
+      for (const item of level) {
+        const { parents, pkg } = item;
+        const key = packageKey(item);
+        const old = previous.get(key);
+        previous.delete(key);
+        if (
+          (old?.registry ?? cache?.registry) === registry &&
+          old?.pkg[1] === pkg[1] && old.pkg[2] === pkg[2] && old.pkg[3] === pkg[3] &&
+          (!parents.length || retained.has(placementKey(parents)))
+        ) {
+          if (old.files) {
+            checks.push({ key, item, rootDir: this.parentDirectory(parents), pkg, files: old.files });
+          } else {
+            damaged.add(key);
+          }
         }
-        damaged.add(key);
       }
-      if (!pending.has(parents.length)) pending.set(parents.length, []);
-      pending.get(parents.length)!.push(item);
+      const valid = await checkInstalledPackages(this.vfs, checks);
+      checks.forEach(({ key, item, files }, index) => {
+        if (valid[index]) retained.set(key, { ...item, files });
+        else damaged.add(key);
+      });
+      const missing = level.filter((item) => !retained.has(packageKey(item)));
+      if (missing.length) pending.push(missing);
     }
 
-    if (cache?.registry === registry && !pending.size && !previous.size) return;
+    if (cache?.registry === registry && !pending.length && !previous.size) return;
     const save = (items: Placement[]) => this.vfs.writeFile(
       this.installCacheFilePath,
       JSON.stringify({
@@ -190,10 +197,10 @@ export class SpawnManager {
       })
     );
     const installed = Array.from(retained.values());
-    if (cache && pending.size) await save(installed);
+    if (cache && pending.length) await save(installed);
     try {
       // 每层内部并行，下一层等所有父包完成后才能写入。
-      for (const level of pending.values()) {
+      for (const level of pending) {
         await runTasks(
           InstallWorker,
           level,

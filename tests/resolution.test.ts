@@ -298,3 +298,63 @@ test('未安装的共享配置包不影响项目本身的 paths', async () => {
   await vfs.writeFile(src + '/local.ts', 'console.log("local-only")');
   expect(await bundle('import "local";')).toContain('local-only');
 });
+
+test('同一轮构建只探测一次同一文件，跳过目录中不存在的扩展名和映射候选', async () => {
+  await vfs.writeFile(src + '/alpha.ts', 'export default "alpha-ts"');
+  await vfs.writeFile(src + '/beta/index.ts', 'export default "beta-index"');
+  await pkg('shared', { '.': './lib.js', './alias': './lib.js' }, {
+    'lib.js': 'export default "shared-lib"',
+  });
+  const options = await setup(`
+    import a from './alpha';
+    import b from './beta';
+    import c from '#alpha';
+    import d from 'shared';
+    import e from 'shared/alias';
+    console.log(a, b, c, d, e, require('./alpha'), require('shared/alias'));
+  `, { tsconfigRaw: { compilerOptions: { paths: { '#alpha': ['./src/missing', './src/alpha'] } } } });
+  const files = jest.spyOn(vfs, 'isFile');
+  const dirs = jest.spyOn(vfs, 'isDirectory');
+  const listings = jest.spyOn(vfs, 'readdir');
+  const js = (await esbuild.build(options)).outputFiles![0].text;
+  for (const value of ['alpha-ts', 'beta-index', 'shared-lib']) expect(js).toContain(value);
+  const probes = files.mock.calls.map(([file]) => file);
+  expect(probes.filter(file => file === src + '/alpha.ts')).toHaveLength(1);
+  expect(probes.filter(file => file === modules + '/shared/lib.js')).toHaveLength(1);
+  expect(probes.some(file => file.startsWith(src + '/missing'))).toBe(false);
+  expect(listings.mock.calls.filter(([dir]) => dir === src)).toHaveLength(1);
+  expect(probes.length + dirs.mock.calls.length + listings.mock.calls.length).toBeLessThanOrEqual(10);
+}, 20000);
+
+test('重建会刷新目录和文件状态，按自定义后缀顺序查找文件再查 index', async () => {
+  await vfs.writeFile(src + '/view/index.ts', 'console.log("index-entry")');
+  await vfs.mkdir(src + '/view.jsx');
+  const context = await esbuild.context(await setup('import "./view";', {
+    resolveExtensions: ['.jsx', '.ts', '.js'],
+  }));
+  const rebuild = async () => (await context.rebuild()).outputFiles![0].text;
+  try {
+    expect(await rebuild()).toContain('index-entry');
+    await vfs.writeFile(src + '/view.js', 'console.log("second-choice")');
+    await vfs.writeFile(src + '/view.ts', 'console.log("first-choice")');
+    expect(await rebuild()).toContain('first-choice');
+    await vfs.deleteFile(src + '/view.ts');
+    expect(await rebuild()).toContain('second-choice');
+    await vfs.removeDirectory(src + '/view.jsx');
+    await vfs.writeFile(src + '/view.jsx', 'console.log("new-file")');
+    expect(await rebuild()).toContain('new-file');
+  } finally {
+    await context.dispose();
+  }
+});
+
+test('显式文件只检查一次且无需目录清单，空扩展名列表禁用推断', async () => {
+  await vfs.writeFile(src + '/direct.ts', 'console.log("explicit")');
+  const listings = jest.spyOn(vfs, 'readdir');
+  const files = jest.spyOn(vfs, 'isFile');
+  const js = await bundle('import "./direct.ts";');
+  expect(js).toContain('explicit');
+  expect(files.mock.calls.filter(([file]) => file === src + '/direct.ts')).toHaveLength(1);
+  await expect(bundle('import "./direct";', { resolveExtensions: [] })).rejects.toThrow(/无法解析模块/);
+  expect(listings).not.toHaveBeenCalled();
+});

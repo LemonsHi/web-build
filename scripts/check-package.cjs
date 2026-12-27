@@ -34,6 +34,10 @@ try {
     const source = read(join(dir, 'dist', worker));
     assert.ok(source.length, `${worker} 为空`);
     new Script(source, { filename: worker });
+    if (name === 'npm') {
+      assert.doesNotMatch(source, /indexedDB/i, '依赖分析 Worker 不应加载 IndexedDB');
+      assert.ok(Buffer.byteLength(source) <= 64000, '依赖分析 Worker 超出 64 kB 体积预算');
+    }
   }
 
   // 只向消费者暴露发布清单中的运行时依赖，不继承仓库的 tsconfig 或 @types。
