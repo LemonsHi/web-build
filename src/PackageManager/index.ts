@@ -7,20 +7,10 @@ import { Logger } from '../Logger';
 import { ROOT_DIR } from '../constants';
 import { ILogItem } from '../types';
 import { DEFAULT_REGISTRY, PACKAGE_NAME } from './constants';
+import { analyzeDependencies, resolveDependencyVersion } from './metadata';
 
 export type PackageInfo = [name: string, version: string, tarball: string, integrity?: string];
 export type PackageFiles = Array<[path: string, size: number]>;
-
-interface PackageMetadata {
-  'dist-tags'?: Record<string, string>;
-  versions: Record<
-    string,
-    {
-      dist?: { tarball?: string; integrity?: string };
-      dependencies?: Record<string, string>;
-    }
-  >;
-}
 
 /** 安装清单来自持久缓存，不接受重复文件或包目录之外的路径。 */
 export function validPackageFiles(value: unknown): value is PackageFiles {
@@ -51,34 +41,80 @@ function matchesPackage(
   );
 }
 
+interface InstalledCheck {
+  rootDir: string;
+  pkg: [string, string, ...unknown[]];
+  files?: PackageFiles;
+}
+
+const MANIFEST_READ_LIMIT = 8;
+const FILE_STAT_LIMIT = 32;
+
+/** 同层所有包共享读取上限，返回与输入顺序一致的检查结果。 */
+export async function checkInstalledPackages(vfs: VirtualFileSystem, checks: InstalledCheck[]) {
+  const targets = checks.map(({ rootDir, pkg }) => path.join(rootDir || '/', 'node_modules', pkg[0]));
+  const valid = checks.map(() => true);
+  const batch: Promise<void>[] = [];
+  async function flush() {
+    const results = await Promise.allSettled(batch);
+    batch.length = 0;
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+    }
+  }
+
+  async function check(index: number, file: string, size?: number) {
+    try {
+      const target = path.join(targets[index], file);
+      if (file === 'package.json') {
+        // 直接核对原始字节数，无须为已读取的清单再执行一次 stat。
+        const data = await vfs.readFile(target, null);
+        const [name, version] = checks[index].pkg;
+        valid[index] = (size === undefined || data.byteLength === size) &&
+          matchesPackage(JSON.parse(data.toString('utf8')), name, version);
+      } else {
+        const stat = await vfs.stats(target);
+        if (!stat?.isFile() || stat.size !== size) valid[index] = false;
+      }
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (error instanceof SyntaxError || code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') {
+        valid[index] = false;
+        return;
+      }
+      throw error;
+    }
+  }
+
+  // 先验证包身份。清单需读取完整文件，限制同时驻留的文件数。
+  for (const [index, { files }] of checks.entries()) {
+    const size = files?.find(([file]) => file === 'package.json')?.[1];
+    batch.push(check(index, 'package.json', size));
+    if (batch.length === MANIFEST_READ_LIMIT) await flush();
+  }
+  if (batch.length) await flush();
+  // 按文件分批，不为每个包单独分配并发槽。
+  for (const [index, { files }] of checks.entries()) {
+    for (const [file, size] of files || []) {
+      if (!valid[index]) break;
+      if (file === 'package.json') continue;
+      batch.push(check(index, file, size));
+      if (batch.length === FILE_STAT_LIMIT) await flush();
+    }
+  }
+  if (batch.length) await flush();
+  return valid;
+}
+
 /** 容器可能在安装后清理或替换过 node_modules，不能仅依赖缓存记录。 */
 export async function installedVersionMatches(
   vfs: VirtualFileSystem,
   rootDir: string,
-  [name, version]: [string, string, ...unknown[]],
+  pkg: InstalledCheck['pkg'],
   files?: PackageFiles
 ) {
-  try {
-    const target = path.join(rootDir || '/', 'node_modules', name);
-    const manifest = JSON.parse(await vfs.readFile(path.join(target, 'package.json')));
-    if (!matchesPackage(manifest, name, version)) return false;
-    // 仅在复用安装结果时检查文件大小。限制同时发出的 IndexedDB 读取数量。
-    if (files) {
-      const batchSize = 32;
-      for (let i = 0; i < files.length; i += batchSize) {
-        const batch = files.slice(i, i + batchSize);
-        const stats = await Promise.all(batch.map(([file]) => vfs.stats(path.join(target, file))));
-        if (stats.some((stat, j) => !stat?.isFile() || stat.size !== batch[j][1])) return false;
-      }
-    }
-    return true;
-  } catch (error) {
-    const code = (error as { code?: string }).code;
-    if (error instanceof SyntaxError || code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') {
-      return false;
-    }
-    throw error;
-  }
+  const [valid] = await checkInstalledPackages(vfs, [{ rootDir, pkg, files }]);
+  return valid;
 }
 
 /**
@@ -175,53 +211,6 @@ export class PackageManager {
     }
   }
 
-  /**
-   * 解析依赖版本为具体版本号
-   * @param packageName 包名
-   * @param versionRange 版本范围（如：^1.0.0, ~2.1.3, >=1.2.0 <2.0.0）
-   * @returns 符合范围的最新版本号
-   */
-  private async resolveDependencyVersion(
-    packageName: string,
-    versionRange: string,
-    options?: Record<string, string>,
-    additionalRanges: string[] = []
-  ) {
-    const registry = options?.registry || DEFAULT_REGISTRY;
-    const response = await fetch(`${registry}/${encodeURIComponent(packageName)}`);
-    if (!response.ok) {
-      throw new Error(`无法获取包信息：${response.status} ${response.statusText}`);
-    }
-
-    const metadata: PackageMetadata = await response.json();
-    const [first, ...others] = [versionRange, ...additionalRanges].map(
-      (range) => metadata['dist-tags']?.[range] || range
-    );
-    const versions = Object.keys(metadata.versions);
-    const candidates = others.length
-      ? versions.filter((version) =>
-          others.every((range) => semver.satisfies(version, range))
-        )
-      : versions;
-    // 无公共版本时由调度器为不兼容的分支分别安装嵌套版本。
-    const resolvedVersion =
-      semver.maxSatisfying(candidates, first) ||
-      (others.length ? semver.maxSatisfying(versions, first) : null);
-    if (!resolvedVersion || !metadata.versions[resolvedVersion]) {
-      throw new Error(`未找到符合版本范围 "${versionRange}" 的版本`);
-    }
-
-    const { dist, dependencies = {} } = metadata.versions[resolvedVersion];
-    if (!dist?.tarball) {
-      throw new Error(`${packageName}@${resolvedVersion} 缺少 tarball 地址`);
-    }
-    if (dist.integrity !== undefined &&
-        (typeof dist.integrity !== 'string' || !dist.integrity.trim())) {
-      throw new Error(`${packageName}@${resolvedVersion} integrity 无效`);
-    }
-    return { resolvedVersion, dependencies, tarballUrl: dist.tarball, integrity: dist.integrity };
-  }
-
   /** 安装指定的依赖包。 */
   public async installPackage(
     rootDir: string = ROOT_DIR,
@@ -245,7 +234,7 @@ export class PackageManager {
       if (!PACKAGE_NAME.test(pkgName)) throw new Error('无效的包名');
       const resolved = url
         ? { resolvedVersion: pkgVersion, tarballUrl: url, integrity: expectedIntegrity }
-        : await this.resolveDependencyVersion(pkgName, pkgVersion, options);
+        : await resolveDependencyVersion(pkgName, pkgVersion, options);
       const { resolvedVersion, tarballUrl } = resolved;
       const integrity = expectedIntegrity ?? resolved.integrity;
       const target = path.join(rootDir || '/', 'node_modules', pkgName);
@@ -297,24 +286,6 @@ export class PackageManager {
     currentNpmInfo: PackageInfo;
     dependencies: [string, string][];
   }> {
-    const [pkgName, pkgVersion = 'latest'] = pkgInfo;
-    const key = `${pkgName}@${pkgVersion}`;
-    try {
-      logStream && Logger.log(logStream, `开始分析: ${key}`);
-      const { resolvedVersion, dependencies, tarballUrl, integrity } =
-        await this.resolveDependencyVersion(pkgName, pkgVersion, options, additionalRanges);
-      logStream && Logger.log(logStream, `分析结束: ${key}`);
-      return {
-        currentNpmInfo: integrity
-          ? [pkgName, resolvedVersion, tarballUrl, integrity]
-          : [pkgName, resolvedVersion, tarballUrl],
-        dependencies: Object.entries(dependencies),
-      };
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      const message = `依赖分析失败：${key}，${reason}`;
-      logStream && Logger.log(logStream, message, 'error');
-      throw new Error(message);
-    }
+    return analyzeDependencies(pkgInfo, options, logStream, additionalRanges);
   }
 }

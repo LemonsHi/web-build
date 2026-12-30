@@ -1,6 +1,7 @@
 import type { BuildOptions, ImportKind } from 'esbuild-wasm';
 import path from 'path-browserify';
 import type { VirtualFileSystem } from '../../VirtualFileSystem';
+import { createFileResolver } from '../utils';
 import { matchPattern } from './pattern';
 
 type Options = Pick<BuildOptions, 'conditions' | 'platform'>;
@@ -77,7 +78,11 @@ function exportedFile(map: unknown, subpath: string, conditions: Set<string>, id
 }
 
 /** 每轮构建新建一次，复用并发查询同一包目录的结果。 */
-export function createPackageResolver(vfs: VirtualFileSystem, options: Options = {}) {
+export function createPackageResolver(
+  vfs: VirtualFileSystem,
+  options: Options = {},
+  files = createFileResolver(vfs)
+) {
   const { platform = 'browser', conditions } = options;
   const active = new Set(['default', ...(conditions || [])]);
   if (platform !== 'neutral') {
@@ -87,7 +92,7 @@ export function createPackageResolver(vfs: VirtualFileSystem, options: Options =
   async function inspect(dir: string) {
     if (!(await vfs.isDirectory(dir))) return;
     const file = path.join(dir, 'package.json');
-    if (!(await vfs.isFile(file))) return {};
+    if (!(await files.isFile(file))) return {};
     const pkg = JSON.parse(await vfs.readFile(file));
     return { exports: pkg.exports as unknown };
   }
@@ -118,7 +123,7 @@ export function createPackageResolver(vfs: VirtualFileSystem, options: Options =
         const subpath = parts.length ? `./${rest}` : '.';
         const relative = exportedFile(pkg.exports, subpath, flags, id);
         const file = path.join(candidate, relative);
-        if (!(await vfs.isFile(file))) throw new Error(`导出文件不存在：${file}`);
+        if (!(await files.isFile(file))) throw new Error(`导出文件不存在：${file}`);
         return file;
       }
       if (parent === path.dirname(parent)) break;

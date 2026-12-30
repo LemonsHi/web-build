@@ -8,6 +8,7 @@ import { PackageManager } from '../PackageManager';
 import { SpawnManager } from '../SpawnManager';
 import { WorkerPool } from '../SpawnManager/utils';
 import { VirtualFileSystem } from '../VirtualFileSystem';
+import { mountFiles } from './mount';
 import type { ILogItem } from '../types';
 
 export interface IFile {
@@ -112,24 +113,7 @@ export class WebContainer {
   }
 
   mount(files: IFile, directory = this.rootDir) {
-    return this.enqueue(async () => {
-      const batch = this.fs.createWriteBatch();
-      const visit = async (tree: IFile, dir: string) => {
-        for (const [name, item] of Object.entries(tree)) {
-          const file = path.join(dir, name);
-          if (item.fileType === 'directory') {
-            await batch.mkdir(file);
-            if (item.children) await visit(item.children, file);
-          } else {
-            const content = item.content ?? '';
-            if (typeof content === 'string' && await this.fs.isFile(file) &&
-                await this.fs.readFile(file) === content) continue;
-            await batch.writeFile(file, content);
-          }
-        }
-      };
-      await visit(files, directory);
-    });
+    return this.enqueue(() => mountFiles(this.fs, files, directory));
   }
 
   spawn(

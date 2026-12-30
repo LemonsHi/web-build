@@ -173,7 +173,9 @@ test('旧版缓存、目录丢失及来源变更均不会误命中', async () =>
   await install();
   expect(await fs.readFile(pkg + '/index.js')).toBe('1.0.0');
   await install('https://mirror.test');
-  expect(request).toHaveBeenNthCalledWith(4, 'https://mirror.test/sample');
+  expect(request).toHaveBeenNthCalledWith(4, 'https://mirror.test/sample', {
+    headers: { Accept: expect.stringContaining('application/vnd.npm.install-v1+json') },
+  });
   expect(request).toHaveBeenCalledTimes(5);
 });
 
@@ -598,4 +600,82 @@ test('入口损坏且修复请求失败后，移除依赖仍会删除受损目�
   await manifest({});
   await install();
   expect(await fs.exists(pkg)).toBe(false);
+});
+
+test('热安装跨包合并文件检查，并发上限不会随同级包数增加', async () => {
+  const names = Array.from({ length: 12 }, (_, i) => 'lib-' + i);
+  await manifest(Object.fromEntries(names.map((name) => [name, '1'])));
+  request.mockImplementation(async (url) => {
+    const file = String(url).split('/').pop()!;
+    if (!file.endsWith('.tgz')) return metadata(file, '1.0.0');
+    return new Response(await packageTarball(file.slice(0, -4), '1.0.0', {
+      'index.js': 'a', 'index.css': 'b', 'data.json': '{}', 'logo.png': 'image',
+    }));
+  });
+  await install();
+  request.mockClear();
+  jest.mocked(spawn).mockClear();
+
+  // 不依赖计时器，直接记录每轮尚未结束的文件操作数。
+  const waves: number[] = [];
+  let active = 0;
+  async function record<T>(task: Promise<T>) {
+    if (!active) waves.push(0);
+    active++;
+    waves[waves.length - 1]++;
+    try {
+      return await task;
+    } finally {
+      active--;
+    }
+  }
+  const read = fs.readFile.bind(fs);
+  const stat = fs.stats.bind(fs);
+  jest.spyOn(fs, 'readFile').mockImplementation((file, encoding) =>
+    file.includes('/node_modules/') ? record(read(file, encoding)) : read(file, encoding)
+  );
+  const stats = jest.spyOn(fs, 'stats').mockImplementation((file) => record(stat(file)));
+  await install();
+  expect(waves).toEqual([8, 4, 32, 16]);
+  expect(stats).toHaveBeenCalledTimes(48);
+  expect(stats.mock.calls.some(([file]) => file.endsWith('package.json'))).toBe(false);
+  expect(spawn).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
+});
+
+test('一包丢失文件而另一包遇到读取故障时，停止安装且保留原有缓存', async () => {
+  await manifest({ a: '1', b: '1' });
+  mockRegistry({ a: { '1.0.0': {} }, b: { '1.0.0': {} } });
+  await install();
+  request.mockClear();
+  const cache = await fs.readFile(root + '/.installCache');
+  await fs.deleteFile(root + '/node_modules/a/index.js');
+  const stat = fs.stats.bind(fs);
+  jest.spyOn(fs, 'stats').mockImplementation(async (file) => {
+    if (file.endsWith('/b/index.js')) throw new Error('read failed');
+    return stat(file);
+  });
+  await expect(install()).rejects.toThrow('read failed');
+  expect(request).not.toHaveBeenCalled();
+  expect(await fs.readFile(root + '/.installCache')).toBe(cache);
+  jest.mocked(fs.stats).mockRestore();
+  await install();
+  expect(await fs.readFile(root + '/node_modules/a/index.js')).toBe('1.0.0');
+});
+
+test('父包已损坏时跳过旧子树检查并按层重装', async () => {
+  await manifest({ a: '1', b: '1' });
+  const downloads = mockRegistry({
+    a: { '1.0.0': { b: '2' } },
+    b: { '1.0.0': {}, '2.0.0': {} },
+  });
+  await install();
+  downloads.length = 0;
+  await fs.deleteFile(root + '/node_modules/a/index.js');
+  const nested = root + '/node_modules/a/node_modules/b/index.js';
+  const stats = jest.spyOn(fs, 'stats');
+  await install();
+  expect(stats).not.toHaveBeenCalledWith(nested);
+  expect(downloads).toEqual(['a@1.0.0', 'b@2.0.0']);
+  expect(await fs.readFile(nested)).toBe('2.0.0');
 });

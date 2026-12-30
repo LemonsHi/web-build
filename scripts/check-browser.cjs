@@ -65,6 +65,42 @@ async function open(browser, directory) {
   return { page, errors, requests, workers };
 }
 
+// 对同一组文件重复挂载，检查实际写入次数，避免在 CI 中依赖机器耗时。
+async function repeatedMount(page) {
+  const result = await page.evaluate(async () => {
+    const box = await WebBuild.WebContainer.boot({ rootDir: '/mount' });
+    try {
+      const files = Object.fromEntries(Array.from({ length: 96 }, (_, i) => {
+        const binary = i % 4 === 3;
+        const content = binary ? new Uint8Array(2048).fill(i) : 'export default ' + i;
+        return [(binary ? 'assets/' : 'src/') + i, { fileType: 'document', content }];
+      }));
+      const changes = [];
+      const write = box.fs.writeFile.bind(box.fs);
+      box.fs.writeFile = (file, ...args) => {
+        changes.push(file);
+        return write(file, ...args);
+      };
+      await box.mount(files);
+      const first = changes.length;
+      changes.length = 0;
+      await box.mount(files);
+      const second = changes.length;
+      files['src/0'].content = 'export default 1';
+      files['assets/3'].content[0] = 255;
+      await box.mount(files);
+      const [byte] = await box.fs.readFile('/mount/assets/3', null);
+      return { first, second, changes, byte };
+    } finally {
+      await box.dispose();
+    }
+  });
+  assert.deepEqual(result, {
+    first: 96, second: 0, changes: ['/mount/src/0', '/mount/assets/3'], byte: 255,
+  });
+  console.log('IndexedDB 重复挂载 96 个文件，未变化时零写入，修改后仅写入两个文件');
+}
+
 // 直接测试生产包中两个依赖 Worker 之间的摘要传递和持久缓存修复。
 async function installation(page) {
   const registry = 'https://packages.test';
@@ -74,12 +110,14 @@ async function installation(page) {
   const body = execFileSync('tar', ['-czf', '-', '-C', path.join(root, 'node_modules', name), '.']);
   const integrity = 'sha512-' + createHash('sha512').update(body).digest('base64');
   let downloads = 0;
+  const metadataHeaders = [];
   await page.route(registry + '/**', (route) => {
     if (route.request().url() === registry + '/package.tgz') {
       const bytes = Buffer.from(body);
       if (++downloads === 1) bytes[4] ^= 1; // 仅改变 gzip 时间戳，内容仍能正常解压。
       return route.fulfill({ headers, body: bytes });
     }
+    metadataHeaders.push(route.request().headers().accept);
     return route.fulfill({ headers, json: { versions: {
       [version]: { dist: { tarball: registry + '/package.tgz', integrity } },
     } } });
@@ -100,6 +138,8 @@ async function installation(page) {
   await page.evaluate((file) => box.fs.deleteFile(file), file);
   await install();
   assert.equal(downloads, 3);
+  assert.equal(metadataHeaders.length, 2);
+  for (const accept of metadataHeaders) assert.match(accept, /^application\/vnd\.npm\.install-v1\+json/);
   assert.equal(await page.evaluate((file) => box.fs.exists(file), file), true);
 }
 
@@ -156,6 +196,7 @@ async function production(browser) {
   const example = readme.match(/```javascript\n([\s\S]*?)```/)[1];
   const code = example.replace("import { WebContainer } from 'web-build'", 'const { WebContainer } = WebBuild');
   await page.evaluate('(async () => {' + code + '})()');
+  await repeatedMount(page);
   assert.equal(workers.filter((url) => /\/(npm|install)\.worker/.test(url)).length, 0);
   assert.ok(!requests.some((url) => url.includes('/chunks/less.')));
 

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { pack } from 'tar-stream';
-import { PackageManager } from '../src/PackageManager';
+import { installedVersionMatches, PackageManager } from '../src/PackageManager';
 import { VirtualFileSystem } from '../src/VirtualFileSystem';
 import { packageTarball } from './fixtures/package';
 
@@ -183,6 +183,16 @@ describe('PackageManager', () => {
     expect(JSON.parse(String(await vfs.readFile(path))).version).toBe('1.0.0');
   });
 
+  it('checks the manifest byte length even when the package name and version still match', async () => {
+    const file = '/app/node_modules/demo/package.json';
+    const data = JSON.stringify({ name: 'demo', version: '1.0.0', description: '中文' });
+    const check = () => installedVersionMatches(vfs, '/app', v1, [['package.json', Buffer.byteLength(data)]]);
+    await vfs.writeFile(file, data);
+    expect(await check()).toBe(true);
+    await vfs.writeFile(file, data + '\n');
+    expect(await check()).toBe(false);
+  });
+
   it('repairs a truncated main and missing internal assets without rereading source files', async () => {
     const tar = pack();
     const manifest = { name: 'demo', version: '1.0.0', main: './lib/main.cjs' };
@@ -271,7 +281,9 @@ describe('PackageManager', () => {
     };
     request.mockResolvedValueOnce(new Response(JSON.stringify(metadata)));
     const result = await manager.dependenciesAnylysis(['demo', spec], { registry });
-    expect(request).toHaveBeenCalledWith(`${registry}/demo`);
+    expect(request).toHaveBeenCalledWith(`${registry}/demo`, {
+      headers: { Accept: expect.stringContaining('application/vnd.npm.install-v1+json') },
+    });
     expect(result).toEqual({
       currentNpmInfo: expected,
       dependencies: expected === v1 ? [['child', '^1']] : [],
@@ -288,7 +300,9 @@ describe('PackageManager', () => {
       .mockResolvedValueOnce(new Response(await packageTarball('demo', v1[1])));
 
     await manager.installPackage('/app', ['demo', 'latest', ''], { registry });
-    expect(request).toHaveBeenNthCalledWith(1, `${registry}/demo`);
+    expect(request).toHaveBeenNthCalledWith(1, `${registry}/demo`, {
+      headers: { Accept: expect.stringContaining('application/vnd.npm.install-v1+json') },
+    });
     expect(request).toHaveBeenNthCalledWith(2, v1[2]);
     expect(await vfs.isFile('/app/node_modules/demo/package.json')).toBe(true);
   });
