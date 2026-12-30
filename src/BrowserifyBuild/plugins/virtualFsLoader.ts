@@ -4,7 +4,9 @@ import type { BuildOptions, ImportKind, Loader } from 'esbuild-wasm';
 import type { VirtualFileSystem } from '../../VirtualFileSystem';
 import type { IPlugin } from '../../types';
 import { ROOT_DIR } from '../../constants';
-import { resolveWithExtensions } from '../utils';
+import { createPackageResolver } from '../resolution/exports';
+import { readTsPaths } from '../resolution/tsconfig';
+import { resolveWithExtensions, splitSpecifier } from '../utils';
 
 const namespace = 'virtual-fs';
 const loaderByExtension: Record<string, Loader> = {
@@ -15,54 +17,73 @@ export const virtualFsLoader = (
   vfs: VirtualFileSystem,
   rootDir: string = ROOT_DIR,
   fileList: Set<string>,
-  options: Pick<BuildOptions, 'external' | 'alias' | 'loader' | 'resolveExtensions'> = {}
+  options: Pick<BuildOptions,
+    'external' | 'alias' | 'loader' | 'resolveExtensions' |
+    'platform' | 'conditions' | 'tsconfig' | 'tsconfigRaw'
+  > = {}
 ): IPlugin => {
   const { external = [], alias = {}, loader = {}, resolveExtensions } = options;
   const aliases = Object.keys(alias).sort((a, b) => b.length - a.length);
   const cache = new Map<string, Promise<string>>();
+  let resolvePackage: ReturnType<typeof createPackageResolver>;
+  let paths: Awaited<ReturnType<typeof readTsPaths>>;
 
-  async function resolve(dir: string, id: string, kind: ImportKind) {
+  async function localFile(base: string) {
+    if (await vfs.isFile(base)) return base;
+    return resolveWithExtensions(vfs, base, resolveExtensions);
+  }
+
+  async function resolve(dir: string, id: string, kind: ImportKind, aliased: boolean) {
     const local = path.isAbsolute(id) || /^\.{1,2}(\/|$)/.test(id);
     if (local || kind === 'entry-point' || kind === 'url-token' || kind === 'import-rule') {
       const base = path.resolve(dir, id);
-      if (await vfs.isFile(base)) return base;
-      const file = await resolveWithExtensions(vfs, base, resolveExtensions);
+      const file = await localFile(base);
       if (file) return file;
       if (local) throw new Error(`无法解析模块：${base}`);
     }
-    const commonJS = kind === 'require-call' || kind === 'require-resolve';
-    return vfs.reslovePath(dir, id, commonJS ? {
-      packageFilter: (pkg) => ({ ...pkg, main: pkg.main || 'index.js' }),
-    } : undefined);
+    // 项目路径映射不能改变依赖包内部的导入，也不再次改写显式 alias 的结果。
+    if (!aliased && paths && !dir.split('/').includes('node_modules')) {
+      for (const candidate of paths(id)) {
+        const file = await localFile(candidate);
+        if (file) return file;
+      }
+    }
+    return resolvePackage(dir, id, kind);
   }
 
   return {
     name: 'virtual-fs-loader',
     setup(build) {
       // 增量重建会复用插件实例，挂载的文件和依赖版本则可能已经变化。
-      build.onStart(() => cache.clear());
+      build.onStart(async () => {
+        cache.clear();
+        resolvePackage = createPackageResolver(vfs, options);
+        paths = await readTsPaths(vfs, rootDir, options);
+      });
       build.onResolve({ filter: /.*/ }, async (args) => {
-        let id = args.path;
-        if (external.some((pattern) => id === pattern || id.startsWith(pattern + '/'))) {
-          return { path: id, external: true };
+        if (external.some((pattern) => args.path === pattern || args.path.startsWith(pattern + '/'))) {
+          return { path: args.path, external: true };
         }
 
+        let { id, suffix } = splitSpecifier(args.path);
         const key = aliases.find((key) =>
           id === key || id.startsWith(key.endsWith('/') ? key : key + '/')
         );
         if (key) {
-          id = alias[key] + id.slice(key.length);
+          const rest = id.slice(key.length);
+          const separator = rest && key.endsWith('/') && !alias[key].endsWith('/') ? '/' : '';
+          const target = splitSpecifier(alias[key] + separator + rest);
+          id = target.id;
+          suffix ||= target.suffix;
           if (id.startsWith('.')) id = path.resolve(rootDir, id);
         }
         const dir = args.importer && args.namespace === namespace
           ? path.dirname(args.importer)
           : args.resolveDir || rootDir;
-        const suffix = id.match(/[?#].*$/)?.[0] || '';
-        if (suffix) id = id.slice(0, -suffix.length);
-        const cacheKey = JSON.stringify([dir, args.kind, id]);
+        const cacheKey = JSON.stringify([dir, args.kind, id, !!key]);
         let pending = cache.get(cacheKey);
         if (!pending) {
-          pending = resolve(dir, id, args.kind);
+          pending = resolve(dir, id, args.kind, !!key);
           cache.set(cacheKey, pending);
         }
         const file = await pending;

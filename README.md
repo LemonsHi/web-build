@@ -56,6 +56,24 @@ const result = await container.spawn(
 
 容器始终使用 esbuild 的 `write: false`，由 WebBuild 将结果写入虚拟文件系统。插件函数无法跨 Worker 传输，自定义插件可通过 `container.getBrowserifyBuild().runBuild({ rootDir: container.rootDir, plugins })` 在主线程使用。
 
+## 模块和样式解析
+
+- 包声明了 `exports` 时，按最近的同名包查找入口和公开子路径。支持精确路径、通配符、数组回退，以及按声明顺序匹配的 `browser`、`import`、`require`、`default` 和自定义条件。显式禁用或未导出的子路径会报错。未声明 `exports` 的包沿用 `module`、`main` 和目录入口解析。
+- 项目源码优先使用显式 `alias`。对于裸模块名，会依次尝试 `paths` 中匹配的候选文件、`baseUrl` 下的文件和依赖包。项目路径映射不改写依赖包内部的导入。
+- 路径配置按 `tsconfigRaw`、显式 `tsconfig`、构建目录下的 `tsconfig.json` 的优先级选取。支持注释、尾随逗号和指向单个本地文件的 `extends`，可多级继承。暂不解析包名或数组形式的 `extends`。文件配置只用于路径解析，JSX 等编译选项可通过 `tsconfigRaw` 或构建参数传入。
+- Less 的 `@import` 从虚拟文件系统加载。支持省略本地文件的 `.less` 后缀、多级相对导入和包的公开子路径。嵌套样式里的相对图片地址以该样式文件为基准。编译时拒绝远程 Less 源码和 `@plugin` 脚本。
+
+例如，在项目根目录挂载以下 `tsconfig.json` 后，`import { Button } from '@/ui'` 可以解析到 `src/ui/index.ts`。修改配置、包导出或导入的样式后可直接重新构建。
+
+```json
+{
+  "compilerOptions": {
+    "baseUrl": "./src",
+    "paths": { "@/*": ["*"] }
+  }
+}
+```
+
 ## 失败恢复与包校验
 
 构建先暂存并核对有变化的产物，再依次替换目标文件、移走过期产物。提交出错时按相反顺序恢复旧文件。只有全部成功后日志才会显示构建完成。若恢复也失败，错误消息会给出保留的备份目录。此机制处理运行中的写入异常，无法保证浏览器进程退出或多个容器同时写入时的跨文件原子性。

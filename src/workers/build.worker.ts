@@ -10,7 +10,7 @@ let logger: Logger | undefined;
 
 // 仅在第一次遇到 .less 时加载编译器，关闭浏览器入口的自动页面扫描。
 const less: LessCompiler = {
-  async render(source) {
+  async render(source, options) {
     global.window = global.window || {
       less: { onReady: false },
       location: {},
@@ -18,7 +18,7 @@ const less: LessCompiler = {
     };
     global.document = global.document || global.window.document;
     const { default: compiler } = await import(/* webpackChunkName: "less" */ 'less');
-    return compiler.render(source);
+    return compiler.render(source, options);
   },
 };
 
