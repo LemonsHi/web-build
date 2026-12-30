@@ -1,8 +1,8 @@
 import { expose } from 'threads/worker';
 
-import { VirtualFileSystem } from '@/VirtualFileSystem';
-import { PackageManager } from '@/PackageManager';
-import { Logger } from '@/Logger';
+import { VirtualFileSystem } from '../VirtualFileSystem';
+import { PackageManager } from '../PackageManager';
+import { Logger } from '../Logger';
 
 class DependenciesAnylysisWorker {
   /**
@@ -19,11 +19,6 @@ class DependenciesAnylysisWorker {
    * 日志记录器实例。
    */
   private logger: Logger | null = null;
-
-  /**
-   * 线程状态
-   */
-  private padding: boolean = false;
 
   constructor() {}
 
@@ -57,47 +52,25 @@ class DependenciesAnylysisWorker {
     /** step3: 初始化日志记录器 */
     this.logger = new Logger();
 
-    /** step4: 初始化worker状态 */
-    this.padding = false;
-
     return { success: true };
   }
 
-  /**
-   * 安装依赖项。
-   *
-   * @param dependencies - 一个包含两个字符串的数组，表示要安装的依赖项及其版本。
-   * @param options - 一个包含安装选项的对象。
-   * @param sharedArrayBuffer - 用于共享内存的 SharedArrayBuffer 实例。
-   * @returns 一个 Promise，表示安装过程的完成。
-   * @throws 如果安装过程中发生错误，则捕获并忽略异常。
-   */
   async dependenciesAnylysis(
     dependencies: [string, string],
-    options: Record<string, string>
+    options: Record<string, string>,
+    additionalRanges: string[]
   ) {
-    try {
-      if (!this.packageManager) {
-        return {};
-      }
-      const { currentNpmInfo, dependencies: depList } =
-        (await this.packageManager.dependenciesAnylysis(
-          dependencies,
-          options,
-          this.logger?.logStream
-        )) || {};
-
-      return { currentNpmInfo, depList };
-    } catch (e) {}
-  }
-
-  setPadding(padding: boolean) {
-    this.padding = padding;
-    return this.padding;
-  }
-
-  getPadding() {
-    return this.padding;
+    if (!this.packageManager) {
+      throw new Error('依赖分析 Worker 尚未初始化');
+    }
+    const { currentNpmInfo, dependencies: depList } =
+      await this.packageManager.dependenciesAnylysis(
+        dependencies,
+        options,
+        this.logger?.logStream,
+        additionalRanges
+      );
+    return { currentNpmInfo, depList };
   }
 
   /**
@@ -138,18 +111,14 @@ const exposedMethods = {
   /** 停止 Worker */
   stop: () => dependenciesAnylysisWorker.stop(),
 
-  /** 安装依赖 */
+  /** 分析依赖 */
   dependenciesAnylysis: (
     dependencies: [string, string],
-    options: Record<string, string>
-  ) => dependenciesAnylysisWorker.dependenciesAnylysis(dependencies, options),
-
-  /** 设置worker状态 */
-  setPadding: (padding: boolean) =>
-    dependenciesAnylysisWorker.setPadding(padding),
-
-  /** 获取worker状态 */
-  getPadding: () => dependenciesAnylysisWorker.getPadding(),
+    options: Record<string, string>,
+    additionalRanges: string[]
+  ) => dependenciesAnylysisWorker.dependenciesAnylysis(
+    dependencies, options, additionalRanges
+  ),
 };
 
 expose(exposedMethods);

@@ -1,7 +1,7 @@
 import path from 'path-browserify';
 
-import { IPlugin } from '@/types';
-import { VirtualFileSystem } from '@/VirtualFileSystem';
+import { IPlugin } from '../../types';
+import { VirtualFileSystem } from '../../VirtualFileSystem';
 
 /**
  * 创建一个 CSS 导入加载器插件，用于解析和替换 CSS 文件中的 @import 语句中的模块路径。
@@ -16,7 +16,7 @@ export const cssLoader = (
 ): IPlugin => ({
   name: 'css-loader',
   setup(build) {
-    build.onLoad({ filter: /\.css$/ }, async (args) => {
+    build.onLoad({ filter: /\.css$/, namespace: 'virtual-fs' }, async (args) => {
       let contents = (await vfs.readFile(args.path)) as string;
       contents = contents?.replace(
         /@import\s+['"]~([^'"]+)['"];/g,

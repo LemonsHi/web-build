@@ -1,158 +1,179 @@
-import * as esbuild from 'esbuild-wasm';
-import { Subject } from 'rxjs';
+import type * as esbuild from 'esbuild-wasm';
+import path from 'path-browserify';
+import type { Subject } from 'rxjs';
 
-import { VirtualFileSystem } from '@/VirtualFileSystem';
-import { ROOT_DIR } from '@/constants';
-import { ILogItem } from '@/types';
-
+import type { VirtualFileSystem } from '../VirtualFileSystem';
+import { ROOT_DIR } from '../constants';
+import type { ILogItem } from '../types';
 import { DEFAULT_ESBUILD_WASM_URL } from './constants';
 import { esbuildConfig } from './configs';
+import type { LessCompiler } from './plugins/lessLoader';
 
-/**
- * 枚举类型 `BuildType` 表示构建工具的类型。
- *
- * @enum {string}
- * @property {string} ESBUILD - 表示使用 esbuild 作为构建工具。
- */
 export enum BuildType {
   ESBUILD = 'esbuild',
 }
 
+export type BuildConfig = esbuild.BuildOptions & { rootDir?: string };
+
+interface OutputStamp {
+  hash: string;
+  size: number;
+  mtime: number;
+}
+
+// 仅跟踪本进程在该 VFS、该项目中写入的文件，不从项目文件读取待删除路径。
+type ProjectOutputs = Map<string, Map<string, OutputStamp>>;
+const generated = new WeakMap<VirtualFileSystem, ProjectOutputs>();
+
+// 同一线程的 esbuild 只能初始化一次。最后一个使用者释放时再停止服务。
+let service: { url: string; ready: Promise<void>; users: number } | undefined;
+
 export class BrowserifyBuild {
-  /**
-   * 编译工具类型。
-   */
-  private buildType: BuildType;
+  private queue = Promise.resolve();
+  private compiler?: typeof esbuild;
+  private logStream?: Subject<ILogItem>;
+  private current?: {
+    key: string;
+    less?: LessCompiler;
+    context: esbuild.BuildContext;
+  };
 
-  /**
-   * 虚拟文件系统实例。
-   */
-  private vfs: VirtualFileSystem;
+  constructor(
+    private buildType: BuildType,
+    private vfs: VirtualFileSystem,
+    private wasmURL: string = DEFAULT_ESBUILD_WASM_URL
+  ) {}
 
-  /**
-   * 初始化完成的 Promise 对象。
-   */
-  private initializeComplete: Promise<void>;
+  private async initialize() {
+    if (this.compiler) return this.compiler;
+    const esbuild = await import(/* webpackChunkName: "esbuild" */ 'esbuild-wasm');
+    if (!service) {
+      const ready = esbuild.initialize({ wasmURL: this.wasmURL, worker: true });
+      service = { url: this.wasmURL, ready, users: 0 };
+    }
+    if (service.url !== this.wasmURL) {
+      throw new Error('切换 wasmURL 前请先释放同一线程中的其他构建器');
+    }
+    const instance = service;
+    instance.users++;
+    try {
+      await instance.ready;
+      this.compiler = esbuild;
+      return esbuild;
+    } catch (error) {
+      if (instance === service) service = undefined;
+      throw error;
+    }
+  }
 
-  /**
-   * less 编译器实例。
-   */
-  private less?: LessStatic = undefined;
+  // esbuild 会合并重叠的 rebuild 调用。串行化以便每次调用使用自己的配置和日志流。
+  private enqueue<T>(task: () => Promise<T>) {
+    const pending = this.queue.then(task);
+    this.queue = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
 
-  /**
-   * 日志流。
-   */
-  private logStream?: Subject<ILogItem> = undefined;
+  private async releaseContext() {
+    const current = this.current;
+    this.current = undefined;
+    await current?.context.dispose();
+  }
 
-  constructor(buildType: BuildType, vfs: VirtualFileSystem) {
-    this.buildType = buildType;
-    this.vfs = vfs;
-
-    /**  初始化 esbuild */
-    this.initializeComplete = esbuild.initialize({
-      wasmURL: DEFAULT_ESBUILD_WASM_URL,
-      worker: true,
+  dispose() {
+    return this.enqueue(async () => {
+      try {
+        await this.releaseContext();
+      } finally {
+        if (this.compiler) {
+          const esbuild = this.compiler;
+          this.compiler = undefined;
+          if (service && --service.users === 0) {
+            service = undefined;
+            await esbuild.stop();
+          }
+        }
+      }
     });
   }
 
-  /**
-   * 获取默认的构建配置。
-   *
-   * 根据构建类型返回相应的默认配置。
-   *
-   * @returns {object} 默认的构建配置对象。
-   */
-  private getDefaultBuildConfig(
-    rootDir: string = ROOT_DIR,
-    buildConfig?: esbuild.BuildOptions
-  ) {
-    switch (this.buildType) {
-      case BuildType.ESBUILD: {
-        return {
-          ...esbuildConfig({
-            rootDir,
-            esbuildConfig: buildConfig,
-            vfs: this.vfs,
-            logStream: this.logStream,
-            less: this.less,
-          }),
-        };
-      }
-    }
-  }
-
-  /**
-   * 使用 esbuild 进行构建的方法。
-   *
-   * @param {Record<string, any>} [buildConfig] - 可选的构建配置对象，覆盖默认配置。
-   * @returns {Promise<string | undefined>} 返回一个 Promise，解析为构建后的输出代码字符串，如果构建失败则返回一个被拒绝的 Promise。
-   * @throws {Error} 如果构建过程中发生错误，将抛出错误。
-   */
-  private async esbuildBuild(buildConfig?: Record<string, any>) {
+  private async unchanged(file: string, stamp: OutputStamp) {
     try {
-      const { rootDir = ROOT_DIR, ...rest } = buildConfig || {};
-
-      /** step1: 等待初始化完成 */
-      await this.initializeComplete;
-
-      /** step2: 执行构建 */
-      const result = await esbuild.build({
-        ...this.getDefaultBuildConfig(rootDir, rest),
-      });
-
-      /** step3: 将构建后的代码写入虚拟文件系统 */
-      await this.vfs.mkdir(`${rootDir}/dist`, { recursive: true });
-
-      const readFileTasks: Promise<boolean>[] = [];
-      for (let i = 0, { length } = result.outputFiles || []; i < length; i++) {
-        const { path, text } = result.outputFiles?.[i] || {};
-        console.log('构建结果：', path, text?.substring(0, 100));
-        path &&
-          readFileTasks.push(this.vfs.writeFile(path, text || '', 'utf-8'));
-      }
-
-      await Promise.all(readFileTasks);
-      const cssContant = (await this.vfs.readFile(
-        `${rootDir}/dist/app.css`
-      )) as string;
-      const jsContant = (await this.vfs.readFile(
-        `${rootDir}/dist/app.js`
-      )) as string;
-      console.log(
-        '构建结果 app.css - ',
-        cssContant?.substring(0, 100),
-        jsContant?.substring(0, 100)
-      );
-      return result;
-    } catch (e) {
-      return Promise.reject(e);
+      const stats = await this.vfs.stats(file);
+      return stats?.isFile() && stats.size === stamp.size &&
+        stats.mtime.getTime() === stamp.mtime;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT') throw error;
+      return false;
     }
   }
 
-  /**
-   * 根据构建配置运行构建任务。
-   *
-   * @param buildConfig - 构建配置对象。
-   * @returns 返回一个 Promise 对象，表示构建任务的结果。
-   * @throws 当构建工具类型未知时，返回一个被拒绝的 Promise。
-   */
-  async runBuild(
-    buildConfig?: Record<string, any>,
-    logStream?: Subject<ILogItem>,
-    lessLoader?: LessStatic
-  ) {
-    this.less = lessLoader;
-    this.logStream = logStream;
-
-    switch (this.buildType) {
-      /** esbuil 编译 */
-      case BuildType.ESBUILD: {
-        return await this.esbuildBuild(buildConfig);
-      }
-      default:
-        return Promise.reject(
-          new Error(`未知的构建工具类型：${this.buildType}`)
-        );
+  private async publish(root: string, files: esbuild.OutputFile[]) {
+    if (!files.length) throw new Error('构建未生成任何产物');
+    let projects = generated.get(this.vfs);
+    if (!projects) {
+      projects = new Map();
+      generated.set(this.vfs, projects);
     }
+    const previous = projects.get(root);
+    const next = new Map<string, OutputStamp>();
+    const writer = this.vfs.createWriteBatch();
+    for (const { path: file, contents, hash } of files) {
+      const old = previous?.get(file);
+      if (old && old.hash === hash && await this.unchanged(file, old)) {
+        next.set(file, old);
+        continue;
+      }
+      await writer.writeFile(file, contents);
+      const stats = await this.vfs.stats(file);
+      if (!stats) throw new Error(`无法读取构建产物：${file}`);
+      next.set(file, { hash, size: stats.size, mtime: stats.mtime.getTime() });
+    }
+
+    // 所有产物写入成功后才清理失效输出，保留其他文件和用户修改过的产物。
+    if (previous) {
+      for (const [file, stamp] of previous) {
+        if (!next.has(file) && await this.unchanged(file, stamp)) {
+          await this.vfs.deleteFile(file);
+        }
+      }
+    }
+    projects.set(root, next);
+  }
+
+  runBuild(config: BuildConfig = {}, logStream?: Subject<ILogItem>, less?: LessCompiler) {
+    return this.enqueue(async () => {
+      if (this.buildType !== BuildType.ESBUILD) {
+        throw new Error(`未知的构建工具类型：${this.buildType}`);
+      }
+      const esbuild = await this.initialize();
+      this.logStream = logStream;
+      try {
+        const { rootDir = ROOT_DIR, ...options } = config;
+        const root = path.resolve('/', rootDir);
+        // 正则配置需要保留匹配规则。自定义插件可能包含闭包，不能比较其 JSON。
+        const key = options.plugins?.length ? '' : JSON.stringify(config, (_, value) =>
+          value instanceof RegExp ? value.toString() : value
+        );
+        if (!key || this.current?.key !== key || this.current.less !== less) {
+          await this.releaseContext();
+          const context = await esbuild.context(esbuildConfig({
+            rootDir: root,
+            vfs: this.vfs,
+            esbuildConfig: options,
+            logStream: () => this.logStream,
+            less,
+          }));
+          this.current = { key, less, context };
+        }
+        const result = await this.current.context.rebuild();
+        await this.publish(root, result.outputFiles || []);
+        return result;
+      } catch (error) {
+        await this.releaseContext();
+        throw error;
+      } finally {
+        this.logStream = undefined;
+      }
+    });
   }
 }

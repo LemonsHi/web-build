@@ -1,0 +1,25 @@
+name: WebBuild CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      WEB_BUILD_PRIVATE_MARKER: test-only-build-environment-2847531
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm test -- --runInBand
+      - run: npm run build
+      - run: npm run test:package
+      - run: npx playwright-core install --with-deps chromium
+      - run: npm run test:browser

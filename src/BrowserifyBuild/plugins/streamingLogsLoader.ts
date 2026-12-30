@@ -1,58 +1,38 @@
-import { Subject } from 'rxjs';
+import type { Subject } from 'rxjs';
+import type { ILogItem, IPlugin, LogType } from '../../types';
+import { Logger } from '../../Logger';
 
-import { ILogItem, IPlugin } from '@/types';
-import { Logger } from '@/Logger';
-
-/**
- * 创建一个流日志插件。
- *
- * @returns {IPlugin} 返回一个包含 `name` 和 `setup` 方法的插件对象。
- *
- * @example
- * ```typescript
- * const plugin = streamingLogsPlugin();
- * ```
- *
- * 插件的 `setup` 方法在构建开始时会输出 "Build started..."，
- * 在构建结束时根据结果输出错误、警告或成功信息。
- */
 export const streamingLogsLoader = (
-  startTime: number,
-  fileList: Set<string>,
-  logStream?: Subject<ILogItem>
-): IPlugin => {
-  const log = (msg: string, type?: 'info' | 'warn' | 'error') => {
-    logStream && Logger.log(logStream, msg, type || 'info');
-  };
+  files: Set<string>,
+  stream?: Subject<ILogItem> | (() => Subject<ILogItem> | undefined)
+): IPlugin => ({
+  name: 'streaming-logs-loader',
+  setup(build) {
+    let startTime = 0;
+    function log(msg: string, type: LogType = 'info') {
+      const target = typeof stream === 'function' ? stream() : stream;
+      if (target) Logger.log(target, msg, type);
+    }
 
-  return {
-    name: 'streaming-logs-loader',
-    setup(build) {
-      build.onStart(() => log('Build started...'));
-
-      build.onEnd((result) => {
-        const endTime = new Date().getTime();
-        log(`Build completed with ${fileList.size} files`);
-        log(`Compiled Files: ${Array.from(fileList)}`);
-
-        if (result.errors.length > 0) {
-          result.errors.forEach((error) => {
-            log(
-              `✘ [ERROR] ${error.text}\n\n     ${error?.location?.file}:${error?.location?.line}:${error?.location?.column}
-      ${error?.location?.line} | ${error?.location?.lineText}`,
-              'error'
-            );
-          });
-        } else if (result.outputFiles) {
-          log(`Compiled ${result.outputFiles.length} files.`);
-          result.outputFiles.forEach((file) => {
-            log(`${file.path} - ${(file.text.length / 1024).toFixed(2)} KB`);
-          });
-        } else {
-          log('No output files generated', 'warn');
-        }
-        log(`⚡ Done in ${endTime - startTime}ms`);
-      });
-    },
-  };
-};
+    build.onStart(() => {
+      startTime = Date.now();
+      files.clear();
+      log('Build started...');
+    });
+    build.onEnd((result) => {
+      for (const { text, location } of result.errors) {
+        const where = location
+          ? `\n${location.file}:${location.line}:${location.column}\n${location.lineText}`
+          : '';
+        log(`✘ [ERROR] ${text}${where}`, 'error');
+      }
+      if (result.errors.length) return;
+      log(`Build completed with ${files.size} files`);
+      log(`Compiled Files: ${Array.from(files)}`);
+      for (const file of result.outputFiles || []) {
+        log(`${file.path} - ${(file.contents.byteLength / 1024).toFixed(2)} KB`);
+      }
+      log(`⚡ Done in ${Date.now() - startTime}ms`);
+    });
+  },
+});

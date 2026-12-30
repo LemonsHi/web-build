@@ -5,3 +5,8 @@ declare module 'worker-loader!*' {
   }
   export default WebpackWorker;
 }
+
+declare module 'less' {
+  const less: import('./src/BrowserifyBuild/plugins/lessLoader').LessCompiler;
+  export default less;
+}
