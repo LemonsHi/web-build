@@ -8,15 +8,35 @@ import { ROOT_DIR } from '../constants';
 import { ILogItem } from '../types';
 import { DEFAULT_REGISTRY, PACKAGE_NAME } from './constants';
 
+export type PackageInfo = [name: string, version: string, tarball: string, integrity?: string];
+export type PackageFiles = Array<[path: string, size: number]>;
+
 interface PackageMetadata {
   'dist-tags'?: Record<string, string>;
   versions: Record<
     string,
     {
-      dist?: { tarball?: string };
+      dist?: { tarball?: string; integrity?: string };
       dependencies?: Record<string, string>;
     }
   >;
+}
+
+/** 安装清单来自持久缓存，不接受重复文件或包目录之外的路径。 */
+export function validPackageFiles(value: unknown): value is PackageFiles {
+  if (!Array.isArray(value)) return false;
+  const paths = new Set<string>();
+  for (const entry of value) {
+    if (!Array.isArray(entry) || entry.length !== 2) return false;
+    const [file, size] = entry;
+    if (
+      typeof file !== 'string' || paths.has(file) || file.includes('\\') ||
+      file.includes('\0') || file.split('/').some((part) => !part || part === '.' || part === '..') ||
+      !Number.isSafeInteger(size) || size < 0
+    ) return false;
+    paths.add(file);
+  }
+  return paths.has('package.json');
 }
 
 function matchesPackage(
@@ -35,13 +55,26 @@ function matchesPackage(
 export async function installedVersionMatches(
   vfs: VirtualFileSystem,
   rootDir: string,
-  [name, version]: [string, string, ...string[]]
+  [name, version]: [string, string, ...unknown[]],
+  files?: PackageFiles
 ) {
   try {
-    const file = path.join(rootDir || '/', 'node_modules', name, 'package.json');
-    return matchesPackage(JSON.parse(await vfs.readFile(file)), name, version);
+    const target = path.join(rootDir || '/', 'node_modules', name);
+    const manifest = JSON.parse(await vfs.readFile(path.join(target, 'package.json')));
+    if (!matchesPackage(manifest, name, version)) return false;
+    // 仅在复用安装结果时检查文件大小。限制同时发出的 IndexedDB 读取数量。
+    if (files) {
+      const batchSize = 32;
+      for (let i = 0; i < files.length; i += batchSize) {
+        const batch = files.slice(i, i + batchSize);
+        const stats = await Promise.all(batch.map(([file]) => vfs.stats(path.join(target, file))));
+        if (stats.some((stat, j) => !stat?.isFile() || stat.size !== batch[j][1])) return false;
+      }
+    }
+    return true;
   } catch (error) {
-    if (error instanceof SyntaxError || (error as { code?: string }).code === 'ENOENT') {
+    const code = (error as { code?: string }).code;
+    if (error instanceof SyntaxError || code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR') {
       return false;
     }
     throw error;
@@ -60,7 +93,7 @@ export async function installedVersionMatches(
  */
 export class PackageManager {
   // 相同目标只保留当前版本。并发请求共享同一次写入，失败后可重试。
-  private installs = new Map<string, { source: string; result: Promise<void> }>();
+  private installs = new Map<string, { source: string; result: Promise<PackageFiles> }>();
 
   constructor(private vfs: VirtualFileSystem) {}
 
@@ -74,8 +107,9 @@ export class PackageManager {
     target: string,
     tarballUrl: string,
     name: string,
-    version: string
-  ): Promise<void> {
+    version: string,
+    integrity?: string
+  ): Promise<PackageFiles> {
     const [response, { extractPackage }] = await Promise.all([
       fetch(tarballUrl),
       import(/* webpackChunkName: "archive" */ './archive'),
@@ -92,7 +126,7 @@ export class PackageManager {
     const backup = path.join(work, 'old');
     let hasBackup = false;
     try {
-      await extractPackage(response, this.vfs, staged);
+      const files = await extractPackage(response, this.vfs, staged, integrity);
       const manifest = path.join(staged, 'package.json');
       if (
         !(await this.vfs.exists(manifest)) ||
@@ -129,6 +163,7 @@ export class PackageManager {
         throw error;
       }
       hasBackup = false;
+      return files;
     } finally {
       // 恢复失败时保留备份，禁止误删仅存的旧版本。
       if (!hasBackup) {
@@ -180,52 +215,70 @@ export class PackageManager {
     if (!dist?.tarball) {
       throw new Error(`${packageName}@${resolvedVersion} 缺少 tarball 地址`);
     }
-    return { resolvedVersion, dependencies, tarballUrl: dist.tarball };
+    if (dist.integrity !== undefined &&
+        (typeof dist.integrity !== 'string' || !dist.integrity.trim())) {
+      throw new Error(`${packageName}@${resolvedVersion} integrity 无效`);
+    }
+    return { resolvedVersion, dependencies, tarballUrl: dist.tarball, integrity: dist.integrity };
   }
 
   /** 安装指定的依赖包。 */
   public async installPackage(
     rootDir: string = ROOT_DIR,
-    packageInfo: [string, string, string],
+    packageInfo: PackageInfo,
     options?: Record<string, string>,
     logStream?: Subject<ILogItem>
   ): Promise<void> {
-    const [pkgName, pkgVersion = 'latest', url] = packageInfo;
+    await this.installPackageWithFiles(rootDir, packageInfo, options, logStream);
+  }
+
+  /** 返回实际解压的文件清单，供安装 Worker 保存到对应目录的缓存。 */
+  async installPackageWithFiles(
+    rootDir: string,
+    packageInfo: PackageInfo,
+    options?: Record<string, string>,
+    logStream?: Subject<ILogItem>
+  ): Promise<PackageFiles> {
+    const [pkgName, pkgVersion = 'latest', url, expectedIntegrity] = packageInfo;
     const key = `${pkgName}@${pkgVersion}`;
     try {
       if (!PACKAGE_NAME.test(pkgName)) throw new Error('无效的包名');
-      const { resolvedVersion, tarballUrl } = url
-        ? { resolvedVersion: pkgVersion, tarballUrl: url }
+      const resolved = url
+        ? { resolvedVersion: pkgVersion, tarballUrl: url, integrity: expectedIntegrity }
         : await this.resolveDependencyVersion(pkgName, pkgVersion, options);
+      const { resolvedVersion, tarballUrl } = resolved;
+      const integrity = expectedIntegrity ?? resolved.integrity;
       const target = path.join(rootDir || '/', 'node_modules', pkgName);
       const source = JSON.stringify([
         options?.registry || DEFAULT_REGISTRY,
         resolvedVersion,
         tarballUrl,
+        integrity,
       ]);
       const current = this.installs.get(target);
       if (current?.source === source) {
-        await current.result;
-        if (await installedVersionMatches(this.vfs, rootDir, [pkgName, resolvedVersion])) {
+        const files = await current.result;
+        if (await installedVersionMatches(this.vfs, rootDir, [pkgName, resolvedVersion], files)) {
           logStream && Logger.log(logStream, `hit cache ${key}`);
-          return;
+          return files;
         }
       }
 
       // 同一目录的不同版本串行写入，避免相互覆盖。
       const install = () =>
-        this.downloadAndExtractTarball(target, tarballUrl, pkgName, resolvedVersion);
+        this.downloadAndExtractTarball(target, tarballUrl, pkgName, resolvedVersion, integrity);
       const result = current ? current.result.then(install, install) : install();
       this.installs.set(target, { source, result });
       try {
-        await result;
+        const files = await result;
+        logStream && Logger.log(logStream, `install npm done ${key}`);
+        return files;
       } catch (error) {
         if (this.installs.get(target)?.result === result) {
           this.installs.delete(target);
         }
         throw error;
       }
-      logStream && Logger.log(logStream, `install npm done ${key}`);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       const message = `安装失败：${key}，${reason}`;
@@ -241,18 +294,20 @@ export class PackageManager {
     logStream?: Subject<ILogItem>,
     additionalRanges?: string[]
   ): Promise<{
-    currentNpmInfo: [string, string, string];
+    currentNpmInfo: PackageInfo;
     dependencies: [string, string][];
   }> {
     const [pkgName, pkgVersion = 'latest'] = pkgInfo;
     const key = `${pkgName}@${pkgVersion}`;
     try {
       logStream && Logger.log(logStream, `开始分析: ${key}`);
-      const { resolvedVersion, dependencies, tarballUrl } =
+      const { resolvedVersion, dependencies, tarballUrl, integrity } =
         await this.resolveDependencyVersion(pkgName, pkgVersion, options, additionalRanges);
       logStream && Logger.log(logStream, `分析结束: ${key}`);
       return {
-        currentNpmInfo: [pkgName, resolvedVersion, tarballUrl],
+        currentNpmInfo: integrity
+          ? [pkgName, resolvedVersion, tarballUrl, integrity]
+          : [pkgName, resolvedVersion, tarballUrl],
         dependencies: Object.entries(dependencies),
       };
     } catch (error) {

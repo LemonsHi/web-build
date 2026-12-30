@@ -1,8 +1,9 @@
 import { ModuleThread, spawn, Thread } from 'threads';
+import type { PackageFiles, PackageInfo } from '../../PackageManager';
 import type { ILogItem } from '../../types';
 
 export type Dependency = [name: string, range: string];
-export type Package = [name: string, version: string, tarball: string];
+export type Package = PackageInfo;
 export type LogHandler = (log: ILogItem) => void;
 type WorkerClass = new () => Worker;
 
@@ -20,7 +21,7 @@ type WorkerMethods = {
     root: string,
     task: Package,
     options: Record<string, string>
-  ): { success: boolean };
+  ): { success: boolean; files: PackageFiles };
 };
 export type WorkerThread = ModuleThread<WorkerMethods>;
 

@@ -112,3 +112,32 @@ test('修改入口和输出目录时保留用户文件，并清理过期产物',
   expect(await vfs.readFile('/custom/old/b.js')).toBe('edited by user');
   expect(await vfs.readFile('/custom/dist/user.js')).toBe('keep');
 }, 20000);
+
+test('实际构建的 CSS 写入失败后 JS 和样式都保留上一版，日志只在提交后报告成功', async () => {
+  const stream = new Subject<ILogItem>();
+  const logs: ILogItem[] = [];
+  stream.subscribe((log) => logs.push(log));
+  const config = { sourcemap: false };
+  const mount = async (name: string, color: string) => {
+    await vfs.writeFile('/vf-root/src/index.jsx', `import './style.css'; console.log("${name}")`);
+    await vfs.writeFile('/vf-root/src/style.css', `p { color: ${color} }`);
+  };
+  await mount('old', 'blue');
+  await builder.runBuild(config);
+  await mount('new', 'red');
+  const write = vfs.writeFile.bind(vfs);
+  const failing = jest.spyOn(vfs, 'writeFile').mockImplementation(async (name, ...args) => {
+    if (name.endsWith('/app.css')) throw new Error('disk full');
+    return write(name, ...args);
+  });
+  await expect(builder.runBuild(config, stream)).rejects.toThrow('disk full');
+  expect(await vfs.readFile('/vf-root/dist/app.js')).toContain('old');
+  expect(await vfs.readFile('/vf-root/dist/app.css')).toContain('blue');
+  expect(logs.some(({ message }) => /Build completed|Done in/.test(message))).toBe(false);
+  expect(logs.some((log) => log.type === 'error' && log.message.includes('disk full'))).toBe(true);
+  failing.mockRestore();
+  await builder.runBuild(config, stream);
+  expect(await vfs.readFile('/vf-root/dist/app.js')).toContain('new');
+  expect(await vfs.readFile('/vf-root/dist/app.css')).toContain('red');
+  expect(logs.filter(({ message }) => message.includes('Build completed'))).toHaveLength(1);
+}, 20000);

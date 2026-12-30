@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
+import { pack } from 'tar-stream';
 import { PackageManager } from '../src/PackageManager';
 import { VirtualFileSystem } from '../src/VirtualFileSystem';
 import { packageTarball } from './fixtures/package';
@@ -178,6 +181,56 @@ describe('PackageManager', () => {
     await manager.installPackage('/app', v1);
     expect(request).toHaveBeenCalledTimes(2);
     expect(JSON.parse(String(await vfs.readFile(path))).version).toBe('1.0.0');
+  });
+
+  it('repairs a truncated main and missing internal assets without rereading source files', async () => {
+    const tar = pack();
+    const manifest = { name: 'demo', version: '1.0.0', main: './lib/main.cjs' };
+    tar.entry({ name: 'package/package.json' }, JSON.stringify(manifest));
+    tar.entry({ name: 'package/lib/main.cjs' }, 'module.exports = "你好"');
+    tar.entry({ name: 'package/lib/data.bin' }, Buffer.from([0, 255, 1]));
+    tar.finalize();
+    const chunks: Buffer[] = [];
+    for await (const chunk of tar) chunks.push(chunk);
+    const bytes = gzipSync(Buffer.concat(chunks));
+    request.mockImplementation(async () => new Response(bytes));
+
+    const install = () => manager.installPackage('/app', v1);
+    const main = '/app/node_modules/demo/lib/main.cjs';
+    const asset = '/app/node_modules/demo/lib/data.bin';
+    await install();
+    const reads = jest.spyOn(vfs, 'readFile');
+    await install();
+    expect(reads.mock.calls.map(([file]) => file)).toEqual(['/app/node_modules/demo/package.json']);
+    expect(request).toHaveBeenCalledTimes(1);
+
+    await vfs.writeFile(main, 'module');
+    await install();
+    expect(await vfs.readFile(main)).toBe('module.exports = "你好"');
+    await vfs.deleteFile(asset);
+    await install();
+    expect(await vfs.readFile(asset, null)).toEqual(Buffer.from([0, 255, 1]));
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it('uses the registry integrity when no tarball is supplied and distinguishes a changed digest', async () => {
+    const good = await packageTarball('demo', '1.0.0', { 'index.js': 'good' });
+    const wrong = await packageTarball('demo', '1.0.0', { 'index.js': 'oops' });
+    const sri = (bytes: Buffer) => 'sha384-' + createHash('sha384').update(bytes).digest('base64');
+    const metadata = { versions: {
+      [v1[1]]: { dist: { tarball: v1[2], integrity: sri(good) } },
+    } };
+    request
+      .mockResolvedValueOnce(new Response(JSON.stringify(metadata)))
+      .mockResolvedValueOnce(new Response(wrong))
+      .mockResolvedValueOnce(new Response(good))
+      .mockResolvedValueOnce(new Response(wrong));
+    await expect(manager.installPackage('/app', ['demo', '1', ''])).rejects.toThrow(/integrity/);
+    expect(await vfs.exists('/app/node_modules/demo')).toBe(false);
+    await manager.installPackage('/app', [...v1, sri(good)]);
+    await manager.installPackage('/app', [...v1, sri(wrong)]);
+    expect(await vfs.readFile('/app/node_modules/demo/index.js')).toBe('oops');
+    expect(request).toHaveBeenCalledTimes(4);
   });
 
   it('distinguishes roots, upgrades, downgrades and registry changes', async () => {

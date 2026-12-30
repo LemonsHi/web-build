@@ -155,3 +155,14 @@ test('挂载跳过未变化的文本，并原样保存二进制切片', async ()
   await container.mount({ 'image.png': { fileType: 'document', content: bytes } });
   expect(await fs.readFile(root + '/image.png', null)).toEqual(Buffer.from([0, 255, 128]));
 });
+
+test('发布失败后重试保留上一次产物所属的 Worker', async () => {
+  worker.build.mockRejectedValueOnce(Object.assign(new Error('disk full'), {
+    name: 'BuildPublishError',
+  }));
+  await expect(container.spawn('npm', ['run', 'build'])).rejects.toThrow('disk full');
+  await expect(container.spawn('npm', ['run', 'build'])).resolves.toEqual(result);
+  expect(worker.build).toHaveBeenCalledTimes(2);
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(Thread.terminate).not.toHaveBeenCalled();
+});

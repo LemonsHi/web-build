@@ -6,6 +6,9 @@ import type { VirtualFileSystem } from '../VirtualFileSystem';
 import { ROOT_DIR } from '../constants';
 import type { ILogItem } from '../types';
 import { DEFAULT_ESBUILD_WASM_URL } from './constants';
+import { Logger } from '../Logger';
+import { publishOutputs } from './publish';
+import { logBuildSuccess } from './plugins/streamingLogsLoader';
 import { esbuildConfig } from './configs';
 import type { LessCompiler } from './plugins/lessLoader';
 
@@ -15,22 +18,13 @@ export enum BuildType {
 
 export type BuildConfig = esbuild.BuildOptions & { rootDir?: string };
 
-interface OutputStamp {
-  hash: string;
-  size: number;
-  mtime: number;
-}
-
-// 仅跟踪本进程在该 VFS、该项目中写入的文件，不从项目文件读取待删除路径。
-type ProjectOutputs = Map<string, Map<string, OutputStamp>>;
-const generated = new WeakMap<VirtualFileSystem, ProjectOutputs>();
-
 // 同一线程的 esbuild 只能初始化一次。最后一个使用者释放时再停止服务。
 let service: { url: string; ready: Promise<void>; users: number } | undefined;
 
 export class BrowserifyBuild {
   private queue = Promise.resolve();
   private compiler?: typeof esbuild;
+  private readonly files = new Set<string>();
   private logStream?: Subject<ILogItem>;
   private current?: {
     key: string;
@@ -96,50 +90,6 @@ export class BrowserifyBuild {
     });
   }
 
-  private async unchanged(file: string, stamp: OutputStamp) {
-    try {
-      const stats = await this.vfs.stats(file);
-      return stats?.isFile() && stats.size === stamp.size &&
-        stats.mtime.getTime() === stamp.mtime;
-    } catch (error) {
-      if ((error as { code?: string }).code !== 'ENOENT') throw error;
-      return false;
-    }
-  }
-
-  private async publish(root: string, files: esbuild.OutputFile[]) {
-    if (!files.length) throw new Error('构建未生成任何产物');
-    let projects = generated.get(this.vfs);
-    if (!projects) {
-      projects = new Map();
-      generated.set(this.vfs, projects);
-    }
-    const previous = projects.get(root);
-    const next = new Map<string, OutputStamp>();
-    const writer = this.vfs.createWriteBatch();
-    for (const { path: file, contents, hash } of files) {
-      const old = previous?.get(file);
-      if (old && old.hash === hash && await this.unchanged(file, old)) {
-        next.set(file, old);
-        continue;
-      }
-      await writer.writeFile(file, contents);
-      const stats = await this.vfs.stats(file);
-      if (!stats) throw new Error(`无法读取构建产物：${file}`);
-      next.set(file, { hash, size: stats.size, mtime: stats.mtime.getTime() });
-    }
-
-    // 所有产物写入成功后才清理失效输出，保留其他文件和用户修改过的产物。
-    if (previous) {
-      for (const [file, stamp] of previous) {
-        if (!next.has(file) && await this.unchanged(file, stamp)) {
-          await this.vfs.deleteFile(file);
-        }
-      }
-    }
-    projects.set(root, next);
-  }
-
   runBuild(config: BuildConfig = {}, logStream?: Subject<ILogItem>, less?: LessCompiler) {
     return this.enqueue(async () => {
       if (this.buildType !== BuildType.ESBUILD) {
@@ -161,12 +111,22 @@ export class BrowserifyBuild {
             vfs: this.vfs,
             esbuildConfig: options,
             logStream: () => this.logStream,
+            fileList: this.files,
             less,
           }));
           this.current = { key, less, context };
         }
+        const started = Date.now();
         const result = await this.current.context.rebuild();
-        await this.publish(root, result.outputFiles || []);
+        const outputs = result.outputFiles || [];
+        try {
+          await publishOutputs(this.vfs, root, outputs);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          if (logStream) Logger.log(logStream, `产物写入失败：${reason}`, 'error');
+          throw Object.assign(new Error(reason), { name: 'BuildPublishError' });
+        }
+        if (logStream) logBuildSuccess(logStream, this.files, outputs, Date.now() - started);
         return result;
       } catch (error) {
         await this.releaseContext();

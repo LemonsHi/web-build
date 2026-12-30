@@ -4,7 +4,7 @@ import InstallWorker from 'worker-loader!../workers/install.worker.ts';
 import NpmWorker from 'worker-loader!../workers/npm.worker.ts';
 
 import { MAX_WORKER_NUM } from '../constants';
-import { installedVersionMatches } from '../PackageManager';
+import { installedVersionMatches, validPackageFiles } from '../PackageManager';
 import { DEFAULT_REGISTRY } from '../PackageManager/constants';
 import { VirtualFileSystem } from '../VirtualFileSystem';
 import { Dependency, LogHandler, runTasks, WorkerPool } from './utils';
@@ -22,6 +22,9 @@ interface PackageCache {
   packages: Placement[];
   requests?: string;
 }
+
+// v1 解析结果没有保存 dist.integrity，首次升级必须重新获取注册表元数据。
+const DEP_CACHE_VERSION = 2;
 
 export class SpawnManager {
   private readonly depCache: string;
@@ -53,8 +56,9 @@ export class SpawnManager {
       }
       throw new Error(`不支持的命令: ${this.command} ${this.args.join(' ')}`);
     } catch (error) {
-      // 源码错误只需重建编译上下文。其他故障释放对应线程，避免丢失无关的构建记录。
-      if (!(error instanceof Error && error.name === 'BuildDiagnosticsError')) {
+      // 源码错误和已回滚的发布错误需保留上一次产物记录。其他故障释放对应线程。
+      if (!(error instanceof Error &&
+        (error.name === 'BuildDiagnosticsError' || error.name === 'BuildPublishError'))) {
         const groups = installing ? [NpmWorker, InstallWorker] : [BuildWorker];
         await this.pool?.dispose(groups).catch((reason) => console.warn('Worker 清理失败', reason));
       }
@@ -83,6 +87,7 @@ export class SpawnManager {
     try {
       const cache = JSON.parse(String(text));
       if (typeof cache?.registry !== 'string') return;
+      if (path === this.depCache && cache.version !== DEP_CACHE_VERSION) return;
       const packages = readPlacements(cache.packages, path === this.installCacheFilePath);
       if (packages) return { registry: cache.registry, requests: cache.requests, packages };
     } catch (error) {
@@ -127,7 +132,9 @@ export class SpawnManager {
     await this.installDependencies(packages, registry, subscribe);
     await this.vfs.writeFile(
       this.depCache,
-      JSON.stringify({ registry, packages, requests: cacheable ? key : undefined })
+      JSON.stringify({
+        version: DEP_CACHE_VERSION, registry, packages, requests: cacheable ? key : undefined,
+      })
     );
   }
 
@@ -145,6 +152,7 @@ export class SpawnManager {
     const cache = await this.readCache(this.installCacheFilePath);
     const previous = new Map(cache?.packages.map((item) => [packageKey(item), item]));
     const retained = new Map<string, Placement>();
+    const damaged = new Set<string>();
     const pending = new Map<number, Placement[]>();
 
     // 父目录被整体替换时，其中的嵌套包也必须重装，即使子包版本没有变化。
@@ -156,15 +164,19 @@ export class SpawnManager {
       previous.delete(key);
       if (
         (old?.registry ?? cache?.registry) === registry &&
-        old?.pkg[1] === pkg[1] && old.pkg[2] === pkg[2] &&
-        (!parents.length || retained.has(placementKey(parents))) &&
-        await installedVersionMatches(this.vfs, this.parentDirectory(parents), pkg)
+        old?.pkg[1] === pkg[1] && old.pkg[2] === pkg[2] && old.pkg[3] === pkg[3] &&
+        (!parents.length || retained.has(placementKey(parents)))
       ) {
-        retained.set(key, item);
-      } else {
-        if (!pending.has(parents.length)) pending.set(parents.length, []);
-        pending.get(parents.length)!.push(item);
+        if (old.files && await installedVersionMatches(
+          this.vfs, this.parentDirectory(parents), pkg, old.files
+        )) {
+          retained.set(key, { ...item, files: old.files });
+          continue;
+        }
+        damaged.add(key);
       }
+      if (!pending.has(parents.length)) pending.set(parents.length, []);
+      pending.get(parents.length)!.push(item);
     }
 
     if (cache?.registry === registry && !pending.size && !previous.size) return;
@@ -172,7 +184,9 @@ export class SpawnManager {
       this.installCacheFilePath,
       JSON.stringify({
         registry,
-        packages: items.map(({ parents, pkg, registry }) => ({ parents, pkg, registry })),
+        packages: items.map(({ parents, pkg, registry, files }) => ({
+          parents, pkg, registry, files, fileCount: files?.length,
+        })),
       })
     );
     const installed = Array.from(retained.values());
@@ -188,10 +202,11 @@ export class SpawnManager {
           async (worker, item) => {
             const root = this.parentDirectory(item.parents);
             const result = await worker.installDependencies(root, item.pkg, { registry });
-            if (!result?.success || !(await installedVersionMatches(this.vfs, root, item.pkg))) {
+            if (!result?.success || !validPackageFiles(result.files) ||
+              !(await installedVersionMatches(this.vfs, root, item.pkg))) {
               throw new Error(`安装失败: ${item.pkg[0]}@${item.pkg[1]} 未完整安装`);
             }
-            installed.push(item);
+            installed.push({ ...item, files: result.files });
           },
           undefined,
           this.pool
@@ -212,16 +227,22 @@ export class SpawnManager {
           if (old.parents.length && !unchanged.has(placementKey(old.parents))) continue;
           const key = packageKey(old);
           if (completed.has(key)) continue;
-          if (!previous.has(key) &&
+          // 修复失败也要保留目录归属，以便移除；不保留其有效清单，重试时必定重装。
+          const invalid = damaged.has(key);
+          if (!invalid && !previous.has(key) &&
             !(await installedVersionMatches(this.vfs, this.parentDirectory(old.parents), old.pkg))) continue;
           const source = old.registry ?? cache.registry;
-          installed.push({ ...old, registry: source === registry ? undefined : source });
+          installed.push({
+            ...old,
+            files: invalid ? undefined : old.files,
+            registry: source === registry ? undefined : source,
+          });
           unchanged.add(key);
         }
       }
       if (installed.length > retained.size) await save(installed);
       throw error;
     }
-    await save(packages);
+    await save(installed);
   }
 }

@@ -1,3 +1,4 @@
+import type { OutputFile } from 'esbuild-wasm';
 import type { Subject } from 'rxjs';
 import type { ILogItem, IPlugin, LogType } from '../../types';
 import { Logger } from '../../Logger';
@@ -8,14 +9,12 @@ export const streamingLogsLoader = (
 ): IPlugin => ({
   name: 'streaming-logs-loader',
   setup(build) {
-    let startTime = 0;
     function log(msg: string, type: LogType = 'info') {
       const target = typeof stream === 'function' ? stream() : stream;
       if (target) Logger.log(target, msg, type);
     }
 
     build.onStart(() => {
-      startTime = Date.now();
       files.clear();
       log('Build started...');
     });
@@ -26,13 +25,18 @@ export const streamingLogsLoader = (
           : '';
         log(`✘ [ERROR] ${text}${where}`, 'error');
       }
-      if (result.errors.length) return;
-      log(`Build completed with ${files.size} files`);
-      log(`Compiled Files: ${Array.from(files)}`);
-      for (const file of result.outputFiles || []) {
-        log(`${file.path} - ${(file.contents.byteLength / 1024).toFixed(2)} KB`);
-      }
-      log(`⚡ Done in ${Date.now() - startTime}ms`);
     });
   },
 });
+
+// esbuild 的 onEnd 只代表编译结束，写入和清理旧产物成功后才能报告完成。
+export function logBuildSuccess(
+  stream: Subject<ILogItem>, files: Set<string>, outputs: OutputFile[], elapsed: number
+) {
+  Logger.log(stream, `Build completed with ${files.size} files`);
+  Logger.log(stream, `Compiled Files: ${Array.from(files)}`);
+  for (const file of outputs) {
+    Logger.log(stream, `${file.path} - ${(file.contents.byteLength / 1024).toFixed(2)} KB`);
+  }
+  Logger.log(stream, `⚡ Done in ${elapsed}ms`);
+}
